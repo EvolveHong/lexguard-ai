@@ -1,0 +1,21 @@
+# Secrets & local env (NEVER commit!)
+.env
+.env.local
+application-local.yml
+
+# Maven / Java
+target/
+*.jar
+*.war
+*.ear
+*.log
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Frontend
+node_modules/
+dist/
