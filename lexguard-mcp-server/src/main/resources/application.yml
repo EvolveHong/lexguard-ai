@@ -1,0 +1,54 @@
+server:
+  port: 8082
+
+spring:
+  application:
+    name: lexguard-mcp-server
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DB:lexguard_ai}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASS:}
+  ai:
+    openai:
+      api-key: ${DASHSCOPE_API_KEY:placeholder}
+      base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+      chat:
+        options:
+          model: qwen-flash
+      embedding:
+        options:
+          model: text-embedding-v4
+          dimensions: 1024
+    mcp:
+      server:
+        name: lexguard-police-mcp
+        version: 1.0.0
+        protocol: STREAMABLE
+        type: SYNC
+        streamable-http:
+          mcp-endpoint: /mcp
+
+lexguard:
+  jwt:
+    secret: ${LEXGUARD_JWT_SECRET:LexGuard-AI-2026-Dev-Jwt-Secret-Key-At-Least-32-Bytes!!}
+  es:
+    uri: ${ES_URI:http://127.0.0.1:9200}
+    auto-init: true
+  neo4j:
+    uri: ${NEO4J_URI:bolt://127.0.0.1:7687}
+    username: ${NEO4J_USER:neo4j}
+    password: ${NEO4J_PASS:lexguard1234}
+  llm:
+    base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+    api-base: ${DASHSCOPE_API_BASE:https://dashscope.aliyuncs.com/api/v1}
+    api-key: ${DASHSCOPE_API_KEY:}
+    reasoning-model: qwen4-35b-a3b
+    light-model: qwen-flash
+    embedding-model: text-embedding-v4
+    embedding-dimensions: 1024
+    rerank-model: qwen3-rerank
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true

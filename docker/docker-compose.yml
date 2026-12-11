@@ -1,0 +1,105 @@
+name: lexguard-middleware
+
+# LexGuard AI 智慧笔录平台 · 全真实中间件编排
+# 全部持久化数据、日志、插件与配置均严格挂载至 D:\Dev\lexguard-middleware
+# 内存总上限约 2.8GB（适配 6.6GB WSL2 Docker 内存配额，防 OOM）
+services:
+  redis:
+    image: redis:7.2-alpine
+    container_name: lexguard-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - D:/Dev/lexguard-middleware/redis/conf/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - D:/Dev/lexguard-middleware/redis/data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  elasticsearch:
+    image: elasticsearch:8.17.0
+    container_name: lexguard-es
+    restart: unless-stopped
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - TZ=Asia/Shanghai
+    volumes:
+      - D:/Dev/lexguard-middleware/es/data:/usr/share/elasticsearch/data
+      - D:/Dev/lexguard-middleware/es/logs:/usr/share/elasticsearch/logs
+      - D:/Dev/lexguard-middleware/es/plugins/analysis-ik:/usr/share/elasticsearch/plugins/analysis-ik:ro
+    deploy:
+      resources:
+        limits:
+          memory: 1152M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  neo4j:
+    image: neo4j:5.26.0-community
+    container_name: lexguard-neo4j
+    restart: unless-stopped
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      - NEO4J_AUTH=neo4j/lexguard1234
+      - NEO4J_server_memory_heap_initial__size=256m
+      - NEO4J_server_memory_heap_max__size=384m
+      - NEO4J_server_memory_pagecache_size=128m
+      - TZ=Asia/Shanghai
+    volumes:
+      - D:/Dev/lexguard-middleware/neo4j/data:/data
+      - D:/Dev/lexguard-middleware/neo4j/logs:/logs
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p lexguard1234 'RETURN 1' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  nacos:
+    image: nacos/nacos-server:v2.4.3
+    container_name: lexguard-nacos
+    restart: unless-stopped
+    ports:
+      - "8848:8848"
+      - "9848:9848"
+    environment:
+      - MODE=standalone
+      - JVM_XMS=256m
+      - JVM_XMX=384m
+      - JVM_XMN=128m
+      - NACOS_AUTH_ENABLE=false
+      - TZ=Asia/Shanghai
+    volumes:
+      - D:/Dev/lexguard-middleware/nacos/logs:/home/nacos/logs
+      - D:/Dev/lexguard-middleware/nacos/data:/home/nacos/data
+    deploy:
+      resources:
+        limits:
+          memory: 640M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8848/nacos/v1/console/health/readiness || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
