@@ -20,3 +20,7 @@ target/
 # Frontend
 node_modules/
 dist/
+
+# Runtime scripts
+.lexguard-pids.json
+logs/

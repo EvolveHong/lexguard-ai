@@ -27,7 +27,7 @@ import java.util.List;
  */
 @Slf4j
 @Component
-@Order(Ordered.HIGHEST_PRECEDENCE)
+@Order(Ordered.HIGHEST_PRECEDENCE + 10)
 @RequiredArgsConstructor
 public class ServerJwtAuthFilter extends OncePerRequestFilter {
 
@@ -70,7 +70,11 @@ public class ServerJwtAuthFilter extends OncePerRequestFilter {
         if (auth != null && auth.startsWith("Bearer ")) {
             return auth.substring(7).trim();
         }
-        String queryToken = request.getParameter("token");
-        return queryToken == null ? null : queryToken.trim();
+        // 仅在 GET/SSE 请求时读取 query 参数 token，避免在 POST multipart 之前触发请求体参数解析
+        if ("GET".equalsIgnoreCase(request.getMethod())) {
+            String queryToken = request.getParameter("token");
+            return queryToken == null ? null : queryToken.trim();
+        }
+        return null;
     }
 }

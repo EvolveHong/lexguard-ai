@@ -24,6 +24,14 @@ class LawRagCoreTest {
         assertThat(LawParentChildSplitter.parseChineseArticleSeq("一百零五", null)).isEqualTo(105.0);
         assertThat(LawParentChildSplitter.parseChineseArticleSeq("一百三十三", "一")).isEqualTo(133.1);
         assertThat(LawParentChildSplitter.parseChineseArticleSeq("二百六十四", null)).isEqualTo(264.0);
+        assertThat(LawParentChildSplitter.parseChineseArticleSeq("71", null)).isEqualTo(71.0);
+        assertThat(LawParentChildSplitter.parseChineseArticleSeq("133", "1")).isEqualTo(133.1);
+        assertThat(LawParentChildSplitter.parseArticleNoLabel("第71条")).isEqualTo(71.0);
+
+        String arabicSample = "第一章 总则\n第1条 第一条示例正文。\n第2条 第二条示例正文。\n第3条之1 第三条之一示例正文。";
+        LawSplitReport r = splitter.split("DEMO_ARABIC", "示例规范", "v1", "STATUTE", "2026-01-01", "9999-12-31", arabicSample);
+        assertThat(r.getArticleCount()).isEqualTo(3);
+        assertThat(r.getMissingArticleNos()).isEmpty();
     }
 
     @Test

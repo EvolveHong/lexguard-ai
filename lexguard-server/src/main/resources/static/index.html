@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LexGuard AI · 智慧笔录法制辅助平台（Vue 3 工作台）</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232563eb'/><text x='16' y='22' font-size='16' font-weight='bold' text-anchor='middle' fill='white'>LG</text></svg>" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/vendor/vue.global.prod.js"></script>
+</head>
+<body>
+<div id="app">
+  <!-- 顶部指挥栏：ABAC 角色切换 + Redisson 实时配额 + Nacos 状态 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">LEXGUARD AI</span>
+      <div>
+        <div class="brand-title">智慧笔录法制辅助学习工作台</div>
+        <div class="brand-sub">Spring Boot 3.5 · Spring AI 1.1 · MCP Streamable HTTP · ES 8.17 + IK · Neo4j 5.26 · Redisson · Nacos</div>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <select class="role-select" v-model="selectedRole" @change="switchRole">
+        <option value="P10086">👮 P10086 张警官（城东派出所 · 主办）</option>
+        <option value="P20001">👮 P20001 李警官（城西派出所 · 跨所越权测试）</option>
+        <option value="P90001">⚖️ P90001 王审核员（市局法制支队 · 全市放行）</option>
+      </select>
+      <span class="telemetry-pill" v-if="sysStatus.quotas">
+        GPU池：全局 {{ sysStatus.quotas.globalAvailable }}/{{ sysStatus.quotas.globalMax }}
+        · 手动 {{ sysStatus.quotas.manualAvailable }}/{{ sysStatus.quotas.manualMax }}
+        · 问答 {{ sysStatus.quotas.qaAvailable }}/{{ sysStatus.quotas.qaMax }}
+      </span>
+      <span class="telemetry-pill">Nacos Prompt：{{ promptCount }} 套</span>
+      <button class="btn btn-sm" @click="refreshSystemStatus">刷新状态</button>
+    </div>
+  </header>
+
+  <!-- 5 大功能模块 Tab -->
+  <nav class="nav-tabs">
+    <button class="nav-tab" :class="{active: activeTab==='analyze'}" @click="activeTab='analyze'">1. 4层审讯分析 &amp; 原文高亮</button>
+    <button class="nav-tab" :class="{active: activeTab==='qa'}" @click="activeTab='qa'">2. 流式问答 &amp; MCP/ABAC</button>
+    <button class="nav-tab" :class="{active: activeTab==='law'}" @click="activeTab='law'">3. 法律知识库 &amp; 混合检索追踪</button>
+    <button class="nav-tab" :class="{active: activeTab==='graph'}" @click="openGraphTab">4. Neo4j 案件关系图谱</button>
+    <button class="nav-tab" :class="{active: activeTab==='eval'}" @click="openDictEvalTab">5. 红线词表热更新 &amp; 离线 Eval</button>
+  </nav>
+
+  <main class="container">
+    <!-- ==================== TAB 1: 4层审讯分析台 ==================== -->
+    <section v-if="activeTab==='analyze'" class="grid-2">
+      <!-- 左侧：审讯笔录原文与高亮 -->
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">审讯笔录权威原文（后端唯一清洗 + 三级重定位高亮）</h3>
+          <span class="badge badge-blue" v-if="currentInquest">{{ currentInquest.caseInfo?.caseType }} · {{ currentInquest.caseInfo?.caseReason }}</span>
+        </div>
+
+        <div class="toolbar">
+          <select class="select" v-model="selectedInquestId" @change="loadInquestDetail" style="flex:1;min-width:220px;">
+            <option v-for="inq in inquestList" :key="inq.inquestId" :value="inq.inquestId">
+              {{ inq.inquestId }} | {{ inq.caseId }} {{ inq.caseName }}（{{ inq.personName }}·{{ inq.recordType }}）
+            </option>
+          </select>
+          <button class="btn btn-sm" @click="editRawMode = !editRawMode">{{ editRawMode ? '返回高亮视图' : '编辑笔录测试增量' }}</button>
+        </div>
+
+        <div class="toolbar">
+          <button class="btn" :disabled="analyzing" @click="triggerAnalysis(1)">自动保存分析 (50字门控)</button>
+          <button class="btn btn-primary" :disabled="analyzing" @click="triggerAnalysis(2)">手动全量分析 (L0→L3)</button>
+          <button class="btn btn-ok" :disabled="analyzing" @click="triggerAnalysis(3)">审讯结束 (含量裁+报告)</button>
+          <button class="btn btn-danger" @click="runPrintCheck(false)">打印签字强拦截</button>
+        </div>
+
+        <div v-if="analyzeBanner.text" class="status-banner" :class="analyzeBanner.type">
+          <span>{{ analyzeBanner.text }}</span>
+          <span class="mono" v-if="analyzeState.clientId">{{ analyzeState.clientId }}</span>
+        </div>
+
+        <!-- 编辑模式：允许改写富文本段落验证增量门槛/防抖合并槽/高亮重定位 -->
+        <div v-if="editRawMode">
+          <p class="muted">每行对应一条原始富文本 &lt;p&gt; 段落，修改后直接点上方分析按钮验证实时清洗与重定位：</p>
+          <textarea class="textarea mono" rows="12" v-model="editableSegmentsText"></textarea>
+        </div>
+
+        <!-- 高亮只读视图 -->
+        <div v-else>
+          <div v-for="line in displayLines" :key="line.qaId"
+               :id="'qa-line-' + line.qaId"
+               class="note-line"
+               :class="[line.qaRole==='Q'?'q':'a', {focused: focusedHighlight && focusedHighlight.qaId===line.qaId}]">
+            <div class="note-meta">
+              <span class="mono"><strong>{{ line.qaId }}</strong> · {{ line.qaRole==='Q'?'讯问/询问':'被讯问人答复' }}</span>
+              <span>{{ line.dataTime || '' }}</span>
+            </div>
+            <div class="note-text" v-html="renderHighlightedLine(line)"></div>
+          </div>
+          <p class="muted" v-if="displayLines.length===0">请选择一份审讯笔录。</p>
+        </div>
+      </div>
+
+      <!-- 右侧：6 大分析结果子 Tab -->
+      <div class="card">
+        <div class="sub-tabs">
+          <button class="sub-tab" :class="{active: analyzeSubTab==='qc'}" @click="analyzeSubTab='qc'">
+            质检纠正 ({{ analyzeState.qcItems.length }})
+          </button>
+          <button class="sub-tab" :class="{active: analyzeSubTab==='elements'}" @click="analyzeSubTab='elements'">
+            六要素/事实卡 ({{ analyzeState.elements.length }})
+          </button>
+          <button class="sub-tab" :class="{active: analyzeSubTab==='conflicts'}" @click="analyzeSubTab='conflicts'">
+            矛盾分析 ({{ analyzeState.conflicts.length }})
+          </button>
+          <button class="sub-tab" :class="{active: analyzeSubTab==='sentencing'}" @click="analyzeSubTab='sentencing'">
+            智能量裁
+          </button>
+          <button class="sub-tab" :class="{active: analyzeSubTab==='l3'}" @click="analyzeSubTab='l3'">
+            追问 &amp; 8章报告
+          </button>
+          <button class="sub-tab" :class="{active: analyzeSubTab==='trace'}" @click="analyzeSubTab='trace'">
+            Trace / Cache ({{ analyzeState.traces.length }})
+          </button>
+        </div>
+
+        <!-- 子Tab 1: 质检纠正 -->
+        <div v-if="analyzeSubTab==='qc'">
+          <div v-if="analyzeState.triggeredContextRules.length" class="status-banner info">
+            <span>L0 AC自动机按需触发语境规则：{{ analyzeState.triggeredContextRules.map(r=>r.triggerWord+'→'+r.suggestWord).join('、') }}</span>
+          </div>
+          <div v-for="item in analyzeState.qcItems" :key="item.resultId || (item.qaId+item.wrongText)"
+               class="item-card" @click="focusRange(item.qaId, item.startOffset, item.endOffset)">
+            <div class="item-top">
+              <div>
+                <span class="badge" :class="qcBadgeClass(item.checkType)">{{ qcTypeLabel(item.checkType) }}</span>
+                <strong style="margin-left:6px;">{{ item.wrongText }} → {{ item.suggestText }}</strong>
+              </div>
+              <span class="mono muted">{{ item.qaId }} [{{ item.startOffset }},{{ item.endOffset }}] {{ item.locateLevel }}</span>
+            </div>
+            <div class="muted">{{ item.reason }}</div>
+            <div v-if="item.verifiedLawId" class="quote-box">
+              权威法条反查通过：<span class="badge badge-green">{{ item.verifiedLawId }}</span> 《{{ item.verifiedLawName }}》{{ item.verifiedArticleNo }}
+            </div>
+            <div class="toolbar" style="margin-top:8px;margin-bottom:0;" @click.stop>
+              <span class="badge" :class="item.status===1?'badge-green':(item.status===2?'badge-gray':'badge-amber')">
+                {{ item.status===1?'已采纳':(item.status===2?'已忽略':'待处理') }}
+              </span>
+              <button class="btn btn-sm" @click="disposeItem(item, 1, false)">采纳</button>
+              <button class="btn btn-sm" @click="disposeItem(item, 2, false)">忽略（写Redis指纹）</button>
+              <button class="btn btn-sm" @click="disposeItem(item, 2, true)">误报回流Eval</button>
+            </div>
+          </div>
+          <p class="muted" v-if="analyzeState.qcItems.length===0">点击左侧分析按钮运行 L0 AC 自动机 + L1 三路质检。</p>
+        </div>
+
+        <!-- 子Tab 2: 六要素与事实卡 -->
+        <div v-if="analyzeSubTab==='elements'">
+          <table class="table" v-if="analyzeState.elements.length">
+            <thead>
+              <tr><th>大类</th><th>检查项</th><th>必填</th><th>覆盖状态</th><th>证据行</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="el in analyzeState.elements" :key="el.elementCode" style="cursor:pointer;"
+                  @click="focusRange(el.qaId, el.startOffset, el.endOffset)">
+                <td>{{ el.parentCode }} {{ el.parentName }}</td>
+                <td>{{ el.elementName }}</td>
+                <td><span class="badge" :class="el.isRequired?'badge-red':'badge-gray'">{{ el.isRequired?'必填':'选填' }}</span></td>
+                <td>
+                  <span class="badge" :class="el.coverStatus===2?'badge-green':(el.coverStatus===1?'badge-amber':'badge-red')">
+                    {{ el.coverStatus===2?'完整覆盖':(el.coverStatus===1?'部分覆盖':'未覆盖') }}
+                  </span>
+                </td>
+                <td class="mono">{{ el.qaId }} {{ el.quote ? ('「'+el.quote.slice(0,22)+'」') : '' }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="analyzeState.factCard && analyzeState.factCard.facts" style="margin-top:14px;">
+            <h4 style="margin:0 0 8px;">结构化事实卡（已双写 ES + Redis 2h，并旁路触发 Neo4j 图谱重建）</h4>
+            <div v-for="(f, idx) in analyzeState.factCard.facts" :key="idx" class="quote-box">
+              <strong>[{{ f.dim }}]</strong> {{ f.value }} <span class="mono muted">({{ f.qaId }})</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子Tab 3: 矛盾分析 -->
+        <div v-if="analyzeSubTab==='conflicts'">
+          <div v-for="c in analyzeState.conflicts" :key="c.resultId || c.summary"
+               class="item-card" @click="focusRange(c.qaIdA, c.startOffsetA, c.endOffsetA)">
+            <div class="item-top">
+              <div>
+                <span class="badge badge-red">{{ c.subType }} · 风险L{{ c.riskLevel }}</span>
+                <strong style="margin-left:6px;">{{ c.summary }}</strong>
+              </div>
+              <span class="badge" :class="c.status===1?'badge-green':(c.status===2?'badge-gray':'badge-amber')">
+                {{ c.status===1?'已采纳':(c.status===2?'已忽略':'待核实') }}
+              </span>
+            </div>
+            <div class="quote-box"><strong>供述 A ({{ c.qaIdA }})：</strong>{{ c.quoteA }}</div>
+            <div class="quote-box" v-if="c.quoteB"><strong>对照 B ({{ c.docIdB }} {{ c.qaIdB }})：</strong>{{ c.quoteB }}</div>
+            <div class="toolbar" style="margin-top:6px;margin-bottom:0;" @click.stop>
+              <button class="btn btn-sm" @click="disposeItem(c, 1, false)">采纳矛盾</button>
+              <button class="btn btn-sm" @click="disposeItem(c, 2, false)">忽略（下次锚点+向量去重继承）</button>
+            </div>
+          </div>
+          <p class="muted" v-if="analyzeState.conflicts.length===0">暂无矛盾输出（自动保存增量不足50字时跳过L2）。</p>
+        </div>
+
+        <!-- 子Tab 4: 智能量裁 -->
+        <div v-if="analyzeSubTab==='sentencing'">
+          <div v-if="!analyzeState.sentencing" class="muted">等待 L2-B 智能量裁执行...</div>
+          <div v-else-if="analyzeState.sentencing.skipped" class="status-banner info">
+            <span>已触发 Java 侧业务门控短路（0 GPU 消耗）：{{ analyzeState.sentencing.skipReason }}</span>
+          </div>
+          <div v-else>
+            <div class="quote-box"><strong>案情摘要：</strong>{{ analyzeState.sentencing.caseSummary }}</div>
+            <div class="quote-box"><strong>要素完整度提示：</strong>{{ analyzeState.sentencing.completeness }}</div>
+            <div class="status-banner ok"><span><strong>量裁参考建议：</strong>{{ analyzeState.sentencing.suggestion }}</span></div>
+            <div v-if="analyzeState.sentencing.verifiedLawId" class="item-card">
+              <div class="item-top">
+                <strong>服务端 law_id 原文反查通过</strong>
+                <span class="badge badge-green">{{ analyzeState.sentencing.verifiedLawId }}</span>
+              </div>
+              <div class="muted">《{{ analyzeState.sentencing.verifiedLawName }}》{{ analyzeState.sentencing.verifiedArticleNo }}</div>
+              <div class="quote-box">{{ analyzeState.sentencing.verifiedFullText }}</div>
+            </div>
+            <div v-else class="status-banner danger"><span>模型引用的法律依据未通过现行法条库原文反查，已自动剥离防幻觉。</span></div>
+          </div>
+        </div>
+
+        <!-- 子Tab 5: 追问与 8 章报告 -->
+        <div v-if="analyzeSubTab==='l3'">
+          <h4 style="margin:0 0 8px;">L3-A 审讯追问建议（融合缺失要素 + 矛盾 + 他方事实）</h4>
+          <div v-for="(s, idx) in analyzeState.suggestions" :key="idx" class="item-card">
+            <span class="badge badge-blue">{{ s.targetType }}</span>
+            <strong style="margin-left:6px;">{{ s.question }}</strong>
+            <div class="muted" style="margin-top:4px;">依据：{{ s.reason }}</div>
+          </div>
+          <div v-if="analyzeState.report && !analyzeState.report.skipped" style="margin-top:14px;">
+            <h4 style="margin:0 0 8px;">L3-B 八章分析报告（仅第3/7章由模型生成，其余6章程序直拼）</h4>
+            <div class="quote-box"><strong>第3章 案件脉络梳理：</strong><br/>{{ analyzeState.report.chapter3Timeline }}</div>
+            <div class="quote-box"><strong>第7章 下一步侦查建议：</strong><br/>{{ analyzeState.report.chapter7NextSteps }}</div>
+          </div>
+        </div>
+
+        <!-- 子Tab 6: Trace & Prefix Caching 真实指标 -->
+        <div v-if="analyzeSubTab==='trace'">
+          <table class="table" v-if="analyzeState.traces.length">
+            <thead>
+              <tr><th>阶段</th><th>模型</th><th>思考</th><th>Prompt / Cached (命中率)</th><th>推理Token</th><th>耗时</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(t, i) in analyzeState.traces" :key="i">
+                <td class="mono">{{ t.stage }}</td>
+                <td class="mono">{{ t.model }}</td>
+                <td><span class="badge" :class="t.thinkingEnabled?'badge-amber':'badge-gray'">{{ t.thinkingEnabled?'ON':'OFF' }}</span></td>
+                <td class="mono">
+                  {{ t.promptTokens }} / <strong>{{ t.cachedTokens }}</strong>
+                  <span class="badge badge-green" v-if="t.promptTokens>0">{{ Math.round(t.cachedTokens*100/t.promptTokens) }}%</span>
+                </td>
+                <td class="mono">{{ t.reasoningTokens }}</td>
+                <td class="mono">{{ t.costMs }}ms</td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-for="(t, i) in analyzeState.traces.filter(x=>x.reasoningPreview)" :key="'r'+i" class="quote-box" style="margin-top:8px;">
+            <strong>{{ t.stage }} 深度思考流片段：</strong><br/>{{ t.reasoningPreview }}
+          </div>
+          <p class="muted" v-if="analyzeState.traces.length===0">运行分析后此处实时展示各层模型耗时、Prefix Caching 真实 cached_tokens 命中率与思考过程。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: 案件级流式问答 & MCP/ABAC ==================== -->
+    <section v-if="activeTab==='qa'" class="card">
+      <div class="card-header">
+        <h3 class="card-title">案件级流式智能问答（Spring AI 1.1 StreamAdvisor + 8082 MCP 工具 + 跨线程 JWT/ABAC）</h3>
+        <span class="badge badge-blue">当前身份：{{ currentRoleLabel }}</span>
+      </div>
+
+      <div class="toolbar">
+        <label class="muted">焦点案件：</label>
+        <select class="select" v-model="qaState.caseId">
+          <option value="C001">C001（城东派出所 · 张某赌博案）</option>
+          <option value="C002">C002（城西派出所 · 王某盗窃案 · 切P10086可测越权拦截）</option>
+          <option value="">不绑定案件（纯法条程序咨询）</option>
+        </select>
+        <button class="btn btn-sm" @click="qaState.question='核查 C001 案件所有涉案人员的办案区入出区状态'">示例1: 查入出区(MCP)</button>
+        <button class="btn btn-sm" @click="qaState.question='请帮我查询 C002 城西盗窃案的入出区状态和笔录内容'">示例2: 测跨所ABAC拦截</button>
+        <button class="btn btn-sm" @click="qaState.question='张某赌博案里赌资3万和5万有哪些供述？按现行治安管理处罚法怎么处罚？'">示例3: 查笔录+现行法条+免责</button>
+        <button class="btn btn-sm" @click="qaState.question='查询图谱里张某和张伟的关系'">示例4: 查Neo4j图谱(MCP)</button>
+      </div>
+
+      <div class="qa-box" id="qa-scroll-box">
+        <div v-for="(m, idx) in qaState.messages" :key="idx" class="qa-msg" :class="m.role">
+          <div class="muted" style="margin-bottom:4px;">{{ m.role==='user' ? '民警提问' : ('LexGuard AI ' + (m.meta||'')) }}</div>
+          <div>{{ m.text }}</div>
+        </div>
+        <div v-if="qaState.messages.length===0" class="muted">
+          提示：点击上方快捷示例，或在顶部下拉框切换「城东民警 P10086」与「市局法制审核员 P90001」对比访问 C002 的真实 ABAC 权限效果。
+        </div>
+      </div>
+
+      <div class="toolbar" style="margin-bottom:0;">
+        <input class="input" style="flex:1;" v-model="qaState.question" @keyup.enter="sendQaStream"
+               placeholder="输入案情或法律问题（模型将按需跨服务调用 8082 MCP 工具并自动追加免责声明）..." />
+        <button class="btn btn-primary" :disabled="qaState.streaming" @click="sendQaStream">流式发送</button>
+        <button class="btn btn-danger" :disabled="!qaState.streaming" @click="stopQaStream">停止生成 (RTopic)</button>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: 法律知识库 & 混合检索追踪 ==================== -->
+    <section v-if="activeTab==='law'">
+      <!-- 顶部全量存储监控 KPI 条（MySQL + ES lg_law_parent + lg_law_child 实时统计） -->
+      <div class="kpi-strip" v-if="lawStats">
+        <div class="kpi-card">
+          <div class="kpi-label">MySQL 法规版本总数</div>
+          <div class="kpi-value">{{ lawStats.mysqlDocTotal }}</div>
+          <div class="kpi-sub">ACTIVE {{ lawStats.mysqlActiveDocs }} · DRAFT {{ lawStats.mysqlDraftDocs }} · DEPRECATED {{ lawStats.mysqlDeprecatedDocs }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">ES 父块总数 (lg_law_parent)</div>
+          <div class="kpi-value">{{ lawStats.esParentTotal }}</div>
+          <div class="kpi-sub">现行生效 {{ lawStats.esParentActive }} · 已软废止 {{ lawStats.esParentDeprecated }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">ES 向量子块总数 (lg_law_child)</div>
+          <div class="kpi-value">{{ lawStats.esChildTotal }}</div>
+          <div class="kpi-sub">现行生效 {{ lawStats.esChildActive }} · 维度 1024d (cosine)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">当前检视版本</div>
+          <div class="kpi-value" style="font-size:16px;margin-top:6px;">{{ chunkInspect ? (chunkInspect.doc.lawCode + ' @ ' + chunkInspect.doc.version) : '未选择' }}</div>
+          <div class="kpi-sub" v-if="chunkInspect">父块 {{ chunkInspect.parentCount }} · 子块 {{ chunkInspect.childCount }} · 已向量化 {{ chunkInspect.vectorizedChildCount }}</div>
+        </div>
+      </div>
+
+      <div class="grid-equal">
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">法律文档 4 步切片 &amp; 零空窗版本发布</h3>
+            <button class="btn btn-sm" @click="loadLawDocs">刷新全部统计与版本</button>
+          </div>
+
+          <div class="toolbar">
+            <input class="input" v-model="lawForm.lawCode" placeholder="lawCode 如 LAW_ZAGL_CF" style="width:140px;" />
+            <input class="input" v-model="lawForm.lawName" placeholder="法律名称" style="flex:1;" />
+            <input class="input" v-model="lawForm.version" placeholder="版本如 2026_v3" style="width:105px;" />
+            <input class="input" type="date" v-model="lawForm.effectiveDate" />
+          </div>
+          <div class="toolbar">
+            <input type="file" ref="lawFileInput" accept=".txt,.md,.docx,.pdf" />
+            <button class="btn btn-primary" :disabled="lawBusy" @click="uploadLawFile">上传切片落 DRAFT</button>
+          </div>
+          <div v-if="lawUploadMsg" class="status-banner ok"><span>{{ lawUploadMsg }}</span></div>
+
+          <table class="table">
+            <thead>
+              <tr><th>ID</th><th>编码 / 版本</th><th>状态</th><th>条数 / 失真率</th><th>操作</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="d in lawDocs" :key="d.id" :class="{'row-selected': chunkInspect && chunkInspect.doc.id === d.id}"
+                  style="cursor:pointer;" @click="inspectLawChunks(d.id)">
+                <td>{{ d.id }}</td>
+                <td>
+                  <strong>{{ d.lawName }}</strong>
+                  <div class="mono muted">{{ d.lawCode }} · {{ d.version }} · {{ d.effectiveDate }} ~ {{ d.expireDate }}</div>
+                </td>
+                <td>
+                  <span class="badge" :class="d.status==='ACTIVE'?'badge-green':(d.status==='DRAFT'?'badge-amber':'badge-gray')">{{ d.status }}</span>
+                </td>
+                <td class="mono">{{ d.articleCount }} 条 / {{ d.charLossRate }}%</td>
+                <td @click.stop>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                    <button class="btn btn-sm" @click="inspectLawChunks(d.id)">查看切片</button>
+                    <button v-if="d.status==='DRAFT'" class="btn btn-sm btn-primary" :disabled="lawBusy" @click="publishLaw(d.id)">发布(Diff)</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">混合检索精排实验室（Rewrite → BM25+kNN → RRF → qwen3-rerank）</h3>
+          </div>
+          <div class="toolbar">
+            <input class="input" style="flex:1;" v-model="lawSearch.query" @keyup.enter="runLawSearch" placeholder="输入口语化问题，如：帮别人提供场地打牌抽水怎么罚？" />
+            <label class="muted"><input type="checkbox" v-model="lawSearch.rewrite" /> Query Rewrite</label>
+            <button class="btn btn-primary" :disabled="lawSearch.loading" @click="runLawSearch">执行检索</button>
+          </div>
+          <div v-if="lawSearch.trace">
+            <div class="status-banner info">
+              <span>改写后：<strong>{{ lawSearch.trace.rewrittenQuery }}</strong></span>
+              <span class="mono">{{ lawSearch.trace.costMs }}ms</span>
+            </div>
+            <div class="toolbar">
+              <span class="badge badge-blue">BM25 命中: {{ lawSearch.trace.bm25HitCount }}</span>
+              <span class="badge badge-blue">kNN 1024维命中: {{ lawSearch.trace.knnHitCount }}</span>
+              <span class="badge badge-amber">RRF 候选: {{ lawSearch.trace.rrfCandidateCount }}</span>
+              <span class="badge badge-green">qwen3-rerank: {{ lawSearch.trace.rerankUsed ? '已启用' : '降级' }}</span>
+            </div>
+            <div v-for="(h, idx) in lawSearch.trace.results" :key="h.parentId" class="item-card">
+              <div class="item-top">
+                <strong>#{{ idx+1 }} 《{{ h.lawName }}》{{ h.articleNo }}（{{ h.version }}）</strong>
+                <span class="badge badge-green mono">Rerank={{ h.rerankScore?.toFixed(4) }} | BM25#{{ h.bm25Rank }} kNN#{{ h.knnRank }}</span>
+              </div>
+              <div class="quote-box">{{ h.fullText }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 全宽：父子切片树 + 1024维向量可视化浏览器 -->
+      <div class="card" style="margin-top:16px;" v-if="chunkInspect">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">
+              全量切片与向量数据浏览器：{{ chunkInspect.doc.lawName }}（{{ chunkInspect.doc.version }}）
+              <span class="badge" style="margin-left:8px;" :class="chunkInspect.doc.status==='ACTIVE'?'badge-green':(chunkInspect.doc.status==='DRAFT'?'badge-amber':'badge-gray')">{{ chunkInspect.doc.status }}</span>
+            </h3>
+            <div class="muted mono" style="margin-top:4px;">
+              共 {{ chunkInspect.parentCount }} 个父块 (lg_law_parent) · {{ chunkInspect.childCount }} 个子块 (lg_law_child) · 已写入 ES 1024维向量 {{ chunkInspect.vectorizedChildCount }} 个 · 失真率 {{ chunkInspect.doc.charLossRate }}%
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <input class="input" v-model="chunkFilter" placeholder="按条号或正文关键词筛选..." style="width:220px;" />
+            <button v-if="chunkInspect.doc.status==='DRAFT'" class="btn btn-primary btn-sm" @click="openDraftParentModal(null)">
+              + 手动补录缺失条文
+            </button>
+          </div>
+        </div>
+
+        <div v-if="chunkInspect.doc.auditMissingNos" class="status-banner info">
+          <span>
+            <strong>条号连续性审计告警（节选文档正常跳号，完整法规请排查漏切）：</strong>{{ chunkInspect.doc.auditMissingNos }}
+            <span v-if="chunkInspect.doc.status==='DRAFT'"> — 可点击右上角「+ 手动补录缺失条文」或下方「编辑本条」在线修补</span>
+          </span>
+        </div>
+
+        <div v-for="p in filteredInspectParents" :key="p.parentId" class="parent-chunk-card">
+          <div class="item-top">
+            <div>
+              <span class="badge badge-blue">父块 Parent</span>
+              <strong style="margin-left:6px;">{{ p.articleNo }}</strong>
+              <span class="muted" style="margin-left:8px;">{{ p.chapterTitle || '无章节头' }}</span>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <span class="badge" :class="p.inEs?'badge-green':'badge-amber'">{{ p.inEs ? 'ES 已索引' : 'DRAFT 预览(未入ES)' }}</span>
+              <span class="mono muted">{{ p.parentId }} · seq={{ p.articleSeq }} · {{ p.charLength }}字</span>
+              <template v-if="chunkInspect.doc.status==='DRAFT'">
+                <button class="btn btn-sm" @click="openDraftParentModal(p)">编辑本条</button>
+                <button class="btn btn-sm btn-danger" @click="deleteDraftParent(p.parentId)">删除本条</button>
+              </template>
+            </div>
+          </div>
+          <div class="mono muted" style="margin-bottom:6px;">
+            articleHash(MD5增量Diff指纹): <strong>{{ p.articleHash }}</strong> · 有效期: {{ p.effectiveDate }} ~ {{ p.expireDate }}
+          </div>
+          <div class="quote-box" style="white-space:pre-wrap;">{{ p.fullText }}</div>
+
+          <!-- 嵌套展示该父块下的全部子块与 1024 维向量状态 -->
+          <div class="child-tree">
+            <div class="muted" style="margin-bottom:6px;font-weight:700;">
+              └─ 对应子块 Child Chunks（共 {{ p.children.length }} 个，用于 BM25 + 1024维 kNN 双路召回）：
+            </div>
+            <div v-for="c in p.children" :key="c.childId" class="child-chunk-card">
+              <div class="item-top" style="margin-bottom:4px;">
+                <span class="mono"><strong>{{ c.childId }}</strong> · {{ c.charLength }}字</span>
+                <span class="badge" :class="c.status==='ACTIVE'?'badge-green':(c.status==='DRAFT'?'badge-amber':'badge-gray')">{{ c.status }}</span>
+              </div>
+              <div style="white-space:pre-wrap;font-size:13px;">{{ c.text }}</div>
+              <div v-if="c.vectorDims > 0" class="vec-pill">
+                ✅ ES 1024维向量已入库 ({{ c.vectorDims }}d) · 前6维预览: [{{ c.vectorPreview.map(v => Number(v).toFixed(4)).join(', ') }}, ...]
+              </div>
+              <div v-else class="badge badge-gray" style="margin-top:6px;">草稿预览态：点击上方「发布(Diff)」后自动计算/复用 1024 维向量入 ES</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: Neo4j 案件关系图谱 ==================== -->
+    <section v-if="activeTab==='graph'" class="card">
+      <div class="card-header">
+        <h3 class="card-title">Neo4j 案件关系图谱（L1 实名跨案唯一 · L2 无证案间隔离 · L3 同音疑似对齐）</h3>
+        <div class="toolbar" style="margin:0;">
+          <select class="select" v-model="graphState.caseId" @change="loadCaseGraph">
+            <option value="C001">C001（城东赌博案 · 观察张某实名脱敏 + 无证张伟 + 李明↔李铭）</option>
+            <option value="C002">C002（城西盗窃案 · 观察另一个张伟独立 entity_key 案间隔离）</option>
+          </select>
+          <button class="btn btn-primary btn-sm" @click="loadCaseGraph">刷新图谱</button>
+        </div>
+      </div>
+
+      <div class="grid-equal">
+        <div>
+          <svg class="svg-wrap" viewBox="0 0 640 400">
+            <g v-for="(e, idx) in svgGraph.edges" :key="'e'+idx">
+              <line :x1="e.x1" :y1="e.y1" :x2="e.x2" :y2="e.y2"
+                    :stroke="e.suspectSame ? '#dc2626' : '#64748b'"
+                    :stroke-dasharray="e.suspectSame ? '6,4' : 'none'"
+                    stroke-width="2" />
+              <text :x="(e.x1+e.x2)/2" :y="(e.y1+e.y2)/2 - 6" text-anchor="middle"
+                    :fill="e.suspectSame ? '#dc2626' : '#334155'" font-size="11" font-weight="600">
+                {{ e.relType }}
+              </text>
+            </g>
+            <g v-for="n in svgGraph.nodes" :key="n.id">
+              <circle :cx="n.x" :cy="n.y" r="26" :fill="nodeColor(n.type)" stroke="#ffffff" stroke-width="2.5" />
+              <text :x="n.x" :y="n.y+4" text-anchor="middle" fill="#fff" font-size="12" font-weight="700">{{ n.name.slice(0,5) }}</text>
+              <text :x="n.x" :y="n.y+42" text-anchor="middle" fill="#475569" font-size="10" class="mono">
+                {{ n.maskedIdNo || n.id.slice(0,14) }}
+              </text>
+            </g>
+          </svg>
+          <p class="muted" style="margin-top:6px;">
+            图例：蓝色=人物(PERSON) · 绿色=地点(PLACE) · 橙色=物品/机构 · 红色虚线=L3同案同音/形近疑似同一人（SUSPECT_SAME）。若图谱为空，请先在 Tab 1 对对应笔录执行一次分析。
+          </p>
+        </div>
+
+        <div>
+          <h4 style="margin:0 0 8px;">图谱关系边与原话出处（共 {{ graphState.edges.length }} 条）</h4>
+          <table class="table">
+            <thead><tr><th>起点 → 终点</th><th>关系类型</th><th>行号 / 原话证据</th></tr></thead>
+            <tbody>
+              <tr v-for="(e, i) in graphState.edges" :key="i">
+                <td class="mono">{{ nodeNameById(e.source) }} → {{ nodeNameById(e.target) }}</td>
+                <td><span class="badge" :class="e.suspectSame?'badge-red':'badge-blue'">{{ e.relType }}</span></td>
+                <td>{{ e.qaId }} {{ e.quote }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: 红线词表热更新 & 离线 Eval ==================== -->
+    <section v-if="activeTab==='eval'" class="grid-equal">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">AC 自动机红线/语境词表（增删即时递增 Redis 版本热加载）</h3>
+        </div>
+        <div class="toolbar">
+          <input class="input" v-model="typoForm.triggerWord" placeholder="触发词" style="width:100px;" />
+          <input class="input" v-model="typoForm.suggestWord" placeholder="规范词" style="width:100px;" />
+          <select class="select" v-model="typoForm.matchMode">
+            <option value="STRICT">STRICT (硬错词)</option>
+            <option value="CONTEXTUAL">CONTEXTUAL (语境词)</option>
+          </select>
+          <input class="input" v-model="typoForm.conditionExpr" placeholder="条件如 recordType=讯问笔录" style="width:150px;" />
+        </div>
+        <div class="toolbar">
+          <input class="input" v-model="typoForm.ruleDesc" placeholder="规则说明（CONTEXTUAL 命中时拼入 W1 user 末尾）" style="flex:1;" />
+          <button class="btn btn-primary" @click="addTypoRule">新增并热加载</button>
+        </div>
+        <table class="table">
+          <thead><tr><th>词条</th><th>模式 / 条件</th><th>说明</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="t in typoList" :key="t.id">
+              <td><strong>{{ t.triggerWord }}</strong> → {{ t.suggestWord }}</td>
+              <td>
+                <span class="badge" :class="t.matchMode==='STRICT'?'badge-red':'badge-amber'">{{ t.matchMode }}</span>
+                <div class="mono muted">{{ t.conditionExpr || '通用' }}</div>
+              </td>
+              <td>{{ t.ruleDesc }}</td>
+              <td><button class="btn btn-sm" @click="deleteTypoRule(t.id)">删除</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">离线 Eval 黄金评测集回归门禁</h3>
+          <button class="btn btn-primary btn-sm" :disabled="evalRunning" @click="runEvalSuite">
+            {{ evalRunning ? '评测运行中...' : '一键跑 Eval 回归' }}
+          </button>
+        </div>
+
+        <div v-if="evalReport" style="margin-bottom:12px;">
+          <div class="status-banner" :class="evalReport.gatePassed ? 'ok' : 'danger'">
+            <span><strong>门禁结论：{{ evalReport.gatePassed ? '通过 (Recall≥80% &amp; Schema≥99%)' : '未通过门禁，禁止发布 Prompt' }}</strong></span>
+            <span class="mono">{{ evalReport.costMs }}ms</span>
+          </div>
+          <div class="toolbar">
+            <span class="badge badge-blue">Precision: {{ (evalReport.precision*100).toFixed(1) }}%</span>
+            <span class="badge badge-blue">Recall: {{ (evalReport.recall*100).toFixed(1) }}%</span>
+            <span class="badge badge-green">F1: {{ (evalReport.f1*100).toFixed(1) }}%</span>
+            <span class="badge badge-amber">Schema合法率: {{ (evalReport.jsonValidRate*100).toFixed(1) }}%</span>
+            <span class="badge badge-gray">TP={{ evalReport.tp }} FP={{ evalReport.fp }} FN={{ evalReport.fn }}</span>
+          </div>
+        </div>
+
+        <table class="table">
+          <thead><tr><th>ID</th><th>样例标题</th><th>来源</th><th>预期标注</th></tr></thead>
+          <tbody>
+            <tr v-for="s in evalSamples" :key="s.sampleId">
+              <td class="mono">{{ s.sampleId }}</td>
+              <td>{{ s.title }}<div class="muted">{{ s.caseType }}·{{ s.caseReason }}</div></td>
+              <td><span class="badge badge-gray">{{ s.sourceType }}</span></td>
+              <td class="mono">错字: {{ s.expectedTyposJson }}<br/>矛盾: {{ s.expectedConflictsJson }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- 打印签字强拦截弹窗 -->
+  <div v-if="printModal.visible" class="modal-mask" @click.self="printModal.visible=false">
+    <div class="modal-box">
+      <h3 style="margin-top:0;">{{ printModal.data.blocked ? '⛔ 打印签字合规强拦截' : '✅ 打印签字合规放行' }}</h3>
+      <p>{{ printModal.data.reason }}</p>
+      <div v-if="printModal.data.blocked">
+        <label class="muted">若确需特殊强制打印，请填写审计说明（将持久化写入 lg_print_audit）：</label>
+        <input class="input" style="width:100%;margin:8px 0 12px;" v-model="printModal.remark" placeholder="例：已核实嫌疑人原话口误并当场宣读确认" />
+      </div>
+      <div class="toolbar" style="justify-content:flex-end;margin-bottom:0;">
+        <button class="btn" @click="printModal.visible=false">关闭</button>
+        <button v-if="printModal.data.blocked" class="btn btn-danger" @click="runPrintCheck(true)">记录审计并强制放行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- DRAFT 草稿条文在线编辑 / 手动补录弹窗 -->
+  <div v-if="draftEditModal.visible" class="modal-mask" @click.self="draftEditModal.visible=false">
+    <div class="modal-box">
+      <h3 style="margin-top:0;">{{ draftEditModal.isNew ? '➕ 手动补录 DRAFT 缺失条文' : '✏️ 编辑 DRAFT 父条文（' + draftEditModal.parentId + '）' }}</h3>
+      <p class="muted" style="margin-top:0;">
+        仅允许修正 <strong>DRAFT</strong> 草稿态条文；保存后系统会自动重算 MD5 <code>articleHash</code>、刷新条号连续性审计告警并实时预览子块切分。
+      </p>
+      <div class="toolbar" style="margin-bottom:8px;">
+        <input class="input" style="width:160px;" v-model="draftEditModal.articleNo" placeholder="条号，如 第71条 或 第七十一条" />
+        <input class="input" style="flex:1;" v-model="draftEditModal.chapterTitle" placeholder="所属章节标题（可选，如 第三章 违反治安管理的行为和处罚）" />
+      </div>
+      <textarea class="textarea" rows="8" v-model="draftEditModal.fullText"
+                placeholder="输入完整法条正文（建议以条号开头，如：第71条 有下列行为之一的，处……）"></textarea>
+      <div class="toolbar" style="justify-content:flex-end;margin-top:12px;margin-bottom:0;">
+        <button class="btn" :disabled="draftEditModal.saving" @click="draftEditModal.visible=false">取消</button>
+        <button class="btn btn-primary" :disabled="draftEditModal.saving" @click="saveDraftParent">
+          {{ draftEditModal.saving ? '保存重算中...' : '保存并刷新审计' }}
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

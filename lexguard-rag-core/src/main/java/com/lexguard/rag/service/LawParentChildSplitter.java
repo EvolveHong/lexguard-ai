@@ -34,7 +34,7 @@ public class LawParentChildSplitter {
     private static final Pattern PART_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇]+编\\s*.*$");
     private static final Pattern CHAPTER_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇]+[章节]\\s*.*$");
     private static final Pattern ARTICLE_PATTERN = Pattern.compile(
-            "^第([一二三四五六七八九十百千零〇]+)条(?:之([一二三四五六七八九十]+))?(\\s+.*|\\s*)$"
+            "^第([一二三四五六七八九十百千零〇0-9]+)条(?:之([一二三四五六七八九十0-9]+))?(\\s+.*|\\s*)$"
     );
     private static final Pattern REF_HINT = Pattern.compile(
             "^(的规定|之规定|规定|处罚|所列|执行|办理|处理|追究|、|，|和|及|或者|至)"
@@ -330,18 +330,24 @@ public class LawParentChildSplitter {
                 .build();
     }
 
-    private List<String> auditMissingArticles(List<LawParentChunk> parents) {
-        if (parents.size() < 2) {
+    public static List<String> auditMissingArticleSeqs(List<Double> seqs) {
+        if (seqs == null || seqs.size() < 2) {
             return List.of();
         }
         Set<Integer> intSeqs = new HashSet<>();
         int minInt = Integer.MAX_VALUE;
         int maxInt = Integer.MIN_VALUE;
-        for (LawParentChunk p : parents) {
-            int val = (int) Math.floor(p.getArticleSeq());
+        for (Double seq : seqs) {
+            if (seq == null || seq <= 0) {
+                continue;
+            }
+            int val = (int) Math.floor(seq);
             intSeqs.add(val);
             minInt = Math.min(minInt, val);
             maxInt = Math.max(maxInt, val);
+        }
+        if (intSeqs.size() < 2) {
+            return List.of();
         }
         List<String> missing = new ArrayList<>();
         for (int i = minInt; i <= maxInt; i++) {
@@ -350,6 +356,10 @@ public class LawParentChildSplitter {
             }
         }
         return missing;
+    }
+
+    private List<String> auditMissingArticles(List<LawParentChunk> parents) {
+        return auditMissingArticleSeqs(parents.stream().map(LawParentChunk::getArticleSeq).toList());
     }
 
     private double computeCharLossRate(String cleanText, List<LawParentChunk> parents) {
@@ -379,8 +389,21 @@ public class LawParentChildSplitter {
     }
 
     /**
-     * 中文条号解析为单调递增浮点序数：
-     * 例：第七十条 -> 70.0，第一百三十三条之一 -> 133.1，第一百零五条 -> 105.0。
+     * 解析完整条号标签（兼容中文“第七十条 / 第一百三十三条之一”与阿拉伯数字“第70条 / 第133条之1”）。
+     */
+    public static double parseArticleNoLabel(String articleNo) {
+        if (articleNo == null || articleNo.isBlank()) {
+            return -1.0;
+        }
+        Matcher m = ARTICLE_PATTERN.matcher(articleNo.trim());
+        if (!m.matches()) {
+            return -1.0;
+        }
+        return parseChineseArticleSeq(m.group(1), m.group(2));
+    }
+
+    /**
+     * 条号数字解析为单调递增浮点序数（同时支持中文数字与阿拉伯数字）。
      */
     public static double parseChineseArticleSeq(String mainCn, String subCn) {
         int mainVal = parseChineseNumber(mainCn);
@@ -398,14 +421,22 @@ public class LawParentChildSplitter {
         return mainVal + frac;
     }
 
-    public static int parseChineseNumber(String cn) {
-        if (cn == null || cn.isBlank()) {
+    public static int parseChineseNumber(String token) {
+        if (token == null || token.isBlank()) {
             return -1;
+        }
+        String trimmed = token.trim();
+        if (trimmed.chars().allMatch(Character::isDigit)) {
+            try {
+                return Integer.parseInt(trimmed);
+            } catch (NumberFormatException e) {
+                return -1;
+            }
         }
         int total = 0;
         int current = 0;
-        for (int i = 0; i < cn.length(); i++) {
-            char c = cn.charAt(i);
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
             if (CN_DIGIT.containsKey(c)) {
                 current = CN_DIGIT.get(c);
             } else if (c == '十') {

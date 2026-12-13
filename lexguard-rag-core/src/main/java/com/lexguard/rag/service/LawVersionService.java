@@ -12,6 +12,7 @@ import com.lexguard.common.api.BizException;
 import com.lexguard.common.entity.LawDocEntity;
 import com.lexguard.common.entity.LawParentEntity;
 import com.lexguard.common.model.LexGuardConstants;
+import com.lexguard.common.util.PiiMaskUtil;
 import com.lexguard.rag.client.BailianEmbeddingClient;
 import com.lexguard.rag.mapper.LawDocMapper;
 import com.lexguard.rag.mapper.LawParentMapper;
@@ -314,6 +315,257 @@ public class LawVersionService {
                 .eq(LawParentEntity::getLawCode, doc.getLawCode())
                 .eq(LawParentEntity::getVersion, doc.getVersion())
                 .orderByAsc(LawParentEntity::getArticleSeq));
+    }
+
+    /**
+     * 知识库全量父子切片与 ES 1024 维向量可视化明细：
+     * - 已发布/已废止版本：直接从 ES lg_law_child 拉取真实子块与向量维度/前 6 维预览；
+     * - 草稿版本（DRAFT）：实时运行切片器预览即将生成的子块与前缀注入效果（向量状态标为待发布）。
+     */
+    public Map<String, Object> inspectDocChunks(Long docId) {
+        LawDocEntity doc = lawDocMapper.selectById(docId);
+        if (doc == null) {
+            throw new BizException(404, "未找到法律文档 docId=" + docId);
+        }
+        List<LawParentEntity> parents = previewParents(docId);
+        Map<String, List<LawChildChunk>> esChildrenByParent = loadEsChildrenByVersion(doc.getLawCode(), doc.getVersion());
+
+        List<Map<String, Object>> parentViews = new ArrayList<>();
+        int totalChildren = 0;
+        int totalVectorized = 0;
+
+        for (LawParentEntity p : parents) {
+            List<LawChildChunk> children = esChildrenByParent.get(p.getParentId());
+            boolean fromEs = children != null && !children.isEmpty();
+            if (!fromEs) {
+                // DRAFT 态实时预览切分出的子块（含引导句与《法名》前缀注入）
+                LawSplitReport preview = splitter.split(
+                        p.getLawCode(), p.getLawName(), p.getVersion(), doc.getDocType(),
+                        p.getEffectiveDate().toString(), p.getExpireDate().toString(), p.getFullText()
+                );
+                int idx = 1;
+                children = new ArrayList<>();
+                for (LawChildChunk c : preview.getChildren()) {
+                    c.setChildId(p.getParentId() + "_C" + idx++);
+                    c.setParentId(p.getParentId());
+                    c.setStatus(p.getStatus());
+                    children.add(c);
+                }
+            }
+
+            List<Map<String, Object>> childViews = new ArrayList<>();
+            for (LawChildChunk c : children) {
+                List<Float> emb = c.getEmbedding();
+                int dims = emb == null ? 0 : emb.size();
+                if (dims > 0) {
+                    totalVectorized++;
+                }
+                List<Float> previewVec = dims > 0 ? emb.subList(0, Math.min(6, dims)) : List.of();
+                Map<String, Object> cv = new HashMap<>();
+                cv.put("childId", c.getChildId());
+                cv.put("status", c.getStatus());
+                cv.put("text", c.getText());
+                cv.put("charLength", c.getText() == null ? 0 : c.getText().length());
+                cv.put("vectorDims", dims);
+                cv.put("vectorPreview", previewVec);
+                cv.put("inEs", fromEs);
+                childViews.add(cv);
+            }
+            totalChildren += childViews.size();
+
+            Map<String, Object> pv = new HashMap<>();
+            pv.put("parentId", p.getParentId());
+            pv.put("partTitle", p.getPartTitle());
+            pv.put("chapterTitle", p.getChapterTitle());
+            pv.put("articleNo", p.getArticleNo());
+            pv.put("articleSeq", p.getArticleSeq());
+            pv.put("articleHash", p.getArticleHash());
+            pv.put("status", p.getStatus());
+            pv.put("effectiveDate", p.getEffectiveDate().toString());
+            pv.put("expireDate", p.getExpireDate().toString());
+            pv.put("fullText", p.getFullText());
+            pv.put("charLength", p.getFullText() == null ? 0 : p.getFullText().length());
+            pv.put("inEs", fromEs);
+            pv.put("children", childViews);
+            parentViews.add(pv);
+        }
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("doc", doc);
+        result.put("parentCount", parentViews.size());
+        result.put("childCount", totalChildren);
+        result.put("vectorizedChildCount", totalVectorized);
+        result.put("parents", parentViews);
+        return result;
+    }
+
+    /**
+     * 汇总 MySQL + ES（lg_law_parent / lg_law_child）实时知识库存储概览。
+     */
+    public Map<String, Object> knowledgeStats() {
+        List<LawDocEntity> docs = listLawDocs();
+        long activeDocs = docs.stream().filter(d -> "ACTIVE".equals(d.getStatus())).count();
+        long draftDocs = docs.stream().filter(d -> "DRAFT".equals(d.getStatus())).count();
+        long deprecatedDocs = docs.stream().filter(d -> "DEPRECATED".equals(d.getStatus())).count();
+
+        long esParentTotal = countEsDocs(LexGuardConstants.ES_IDX_LAW_PARENT, null);
+        long esParentActive = countEsDocs(LexGuardConstants.ES_IDX_LAW_PARENT, "ACTIVE");
+        long esParentDeprecated = countEsDocs(LexGuardConstants.ES_IDX_LAW_PARENT, "DEPRECATED");
+        long esChildTotal = countEsDocs(LexGuardConstants.ES_IDX_LAW_CHILD, null);
+        long esChildActive = countEsDocs(LexGuardConstants.ES_IDX_LAW_CHILD, "ACTIVE");
+
+        Map<String, Object> stats = new HashMap<>();
+        stats.put("mysqlDocTotal", docs.size());
+        stats.put("mysqlActiveDocs", activeDocs);
+        stats.put("mysqlDraftDocs", draftDocs);
+        stats.put("mysqlDeprecatedDocs", deprecatedDocs);
+        stats.put("esParentTotal", esParentTotal);
+        stats.put("esParentActive", esParentActive);
+        stats.put("esParentDeprecated", esParentDeprecated);
+        stats.put("esChildTotal", esChildTotal);
+        stats.put("esChildActive", esChildActive);
+        return stats;
+    }
+
+    /**
+     * 草稿态在线修正：编辑已有父条文或手动补录缺失条文，并自动重算 articleHash 与 auditMissingNos。
+     * 严禁修改已发布 ACTIVE 或已废止 DEPRECATED 版本（不可变版本治理原则）。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public Map<String, Object> saveOrUpdateDraftParent(Long docId,
+                                                       String parentId,
+                                                       String chapterTitle,
+                                                       String articleNo,
+                                                       Double articleSeq,
+                                                       String fullText) {
+        LawDocEntity doc = requireDraftDoc(docId);
+        if (articleNo == null || articleNo.isBlank() || fullText == null || fullText.isBlank()) {
+            throw new BizException("条号与条文正文均不能为空");
+        }
+        String cleanNo = articleNo.trim();
+        String cleanBody = fullText.trim();
+        double seq = (articleSeq != null && articleSeq > 0)
+                ? articleSeq
+                : LawParentChildSplitter.parseArticleNoLabel(cleanNo);
+        if (seq <= 0) {
+            List<LawParentEntity> existing = previewParents(docId);
+            seq = existing.isEmpty() ? 1.0 : existing.getLast().getArticleSeq() + 1.0;
+        }
+
+        if (parentId != null && !parentId.isBlank()) {
+            LawParentEntity existing = lawParentMapper.selectById(parentId);
+            if (existing == null || !doc.getLawCode().equals(existing.getLawCode())
+                    || !doc.getVersion().equals(existing.getVersion())) {
+                throw new BizException(404, "未找到草稿父条文 parentId=" + parentId);
+            }
+            existing.setChapterTitle(chapterTitle == null ? "" : chapterTitle.trim());
+            existing.setArticleNo(cleanNo);
+            existing.setArticleSeq(seq);
+            existing.setFullText(cleanBody);
+            existing.setArticleHash(PiiMaskUtil.md5Hex(cleanBody));
+            lawParentMapper.updateById(existing);
+        } else {
+            String seqKey = (seq == Math.floor(seq))
+                    ? String.valueOf((int) seq)
+                    : String.valueOf(seq).replace('.', '_');
+            String newParentId = doc.getLawCode() + "_" + doc.getVersion() + "_ART" + seqKey;
+            if (lawParentMapper.selectById(newParentId) != null) {
+                throw new BizException("草稿中已存在同序号条文 " + newParentId + "，请直接编辑该条");
+            }
+            LawParentEntity entity = new LawParentEntity();
+            entity.setParentId(newParentId);
+            entity.setLawCode(doc.getLawCode());
+            entity.setLawName(doc.getLawName());
+            entity.setVersion(doc.getVersion());
+            entity.setPartTitle("");
+            entity.setChapterTitle(chapterTitle == null ? "" : chapterTitle.trim());
+            entity.setArticleNo(cleanNo);
+            entity.setArticleSeq(seq);
+            entity.setArticleHash(PiiMaskUtil.md5Hex(cleanBody));
+            entity.setStatus("DRAFT");
+            entity.setEffectiveDate(doc.getEffectiveDate());
+            entity.setExpireDate(doc.getExpireDate());
+            entity.setFullText(cleanBody);
+            lawParentMapper.insert(entity);
+        }
+
+        recomputeDraftAudit(doc);
+        return inspectDocChunks(docId);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public Map<String, Object> deleteDraftParent(Long docId, String parentId) {
+        LawDocEntity doc = requireDraftDoc(docId);
+        LawParentEntity existing = lawParentMapper.selectById(parentId);
+        if (existing == null || !doc.getLawCode().equals(existing.getLawCode())
+                || !doc.getVersion().equals(existing.getVersion())) {
+            throw new BizException(404, "未找到草稿父条文 parentId=" + parentId);
+        }
+        lawParentMapper.deleteById(parentId);
+        recomputeDraftAudit(doc);
+        return inspectDocChunks(docId);
+    }
+
+    private LawDocEntity requireDraftDoc(Long docId) {
+        LawDocEntity doc = lawDocMapper.selectById(docId);
+        if (doc == null) {
+            throw new BizException(404, "未找到法律文档 docId=" + docId);
+        }
+        if (!"DRAFT".equals(doc.getStatus())) {
+            throw new BizException("仅允许在 DRAFT 草稿态在线编辑/补录条文；已发布版本不可直接修改，请升级新版本");
+        }
+        return doc;
+    }
+
+    private void recomputeDraftAudit(LawDocEntity doc) {
+        List<LawParentEntity> parents = lawParentMapper.selectList(new LambdaQueryWrapper<LawParentEntity>()
+                .eq(LawParentEntity::getLawCode, doc.getLawCode())
+                .eq(LawParentEntity::getVersion, doc.getVersion())
+                .orderByAsc(LawParentEntity::getArticleSeq));
+        List<String> missing = LawParentChildSplitter.auditMissingArticleSeqs(
+                parents.stream().map(LawParentEntity::getArticleSeq).toList()
+        );
+        doc.setArticleCount(parents.size());
+        doc.setAuditMissingNos(String.join(",", missing));
+        lawDocMapper.updateById(doc);
+    }
+
+    private Map<String, List<LawChildChunk>> loadEsChildrenByVersion(String lawCode, String version) {
+        Map<String, List<LawChildChunk>> grouped = new HashMap<>();
+        try {
+            SearchResponse<LawChildChunk> resp = esClient.search(s -> s
+                            .index(LexGuardConstants.ES_IDX_LAW_CHILD)
+                            .size(1000)
+                            .query(q -> q.bool(b -> b
+                                    .filter(f -> f.term(t -> t.field("law_code").value(lawCode)))
+                                    .filter(f -> f.term(t -> t.field("version").value(version)))
+                            )),
+                    LawChildChunk.class);
+            for (Hit<LawChildChunk> hit : resp.hits().hits()) {
+                LawChildChunk c = hit.source();
+                if (c != null && c.getParentId() != null) {
+                    grouped.computeIfAbsent(c.getParentId(), k -> new ArrayList<>()).add(c);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Failed to load ES child chunks for {}@{}: {}", lawCode, version, e.getMessage());
+        }
+        return grouped;
+    }
+
+    private long countEsDocs(String index, String status) {
+        try {
+            var resp = esClient.count(c -> {
+                c.index(index);
+                if (status != null) {
+                    c.query(q -> q.term(t -> t.field("status").value(status)));
+                }
+                return c;
+            });
+            return resp.count();
+        } catch (Exception e) {
+            return 0L;
+        }
     }
 
     private List<LawChildChunk> loadEsChildrenByParentId(String parentId) throws IOException {
