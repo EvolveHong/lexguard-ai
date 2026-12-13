@@ -28,16 +28,21 @@ import java.util.regex.Pattern;
 public class LawParentChildSplitter {
 
     private static final int CHILD_SPLIT_THRESHOLD = 350;
+    private static final int ENUM_SPLIT_THRESHOLD = 220;
+    private static final int MULTI_CLAUSE_SPLIT_THRESHOLD = 250;
     private static final int WINDOW_SIZE = 500;
     private static final int WINDOW_OVERLAP = 80;
+    private static final Pattern EXPLICIT_CLAUSE_PREFIX = Pattern.compile("^第[一二三四五六七八九十0-9]+款");
 
-    private static final Pattern PART_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇]+编\\s*.*$");
-    private static final Pattern CHAPTER_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇]+[章节]\\s*.*$");
+    private static final Pattern PART_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+编(\\s+.*|\\s*)$");
+    private static final Pattern CHAPTER_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+章(\\s+.*|\\s*)$");
+    private static final Pattern SECTION_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+节(\\s+.*|\\s*)$");
     private static final Pattern ARTICLE_PATTERN = Pattern.compile(
             "^第([一二三四五六七八九十百千零〇0-9]+)条(?:之([一二三四五六七八九十0-9]+))?(\\s+.*|\\s*)$"
     );
+    // 仅拦截绝不可能作为独立法条开头的语法引用续接词（紧贴条号的“第十一条办理/规定”已由 ARTICLE_PATTERN 的空白约束拦掉）
     private static final Pattern REF_HINT = Pattern.compile(
-            "^(的规定|之规定|规定|处罚|所列|执行|办理|处理|追究|、|，|和|及|或者|至)"
+            "^(的规定|之规定|所列|、|，|；|和|及|或者|至|以及)"
     );
     private static final Pattern ENUM_ITEM_PATTERN = Pattern.compile(
             "^(（[一二三四五六七八九十百]+）|\\([一二三四五六七八九十百]+\\)|\\d+[.、])"
@@ -113,6 +118,7 @@ public class LawParentChildSplitter {
         String[] lines = cleanText.split("\n");
         String currentPart = "";
         String currentChapter = "";
+        String currentSection = "";
 
         String activeArticleNo = null;
         double activeSeq = 0.0;
@@ -126,12 +132,19 @@ public class LawParentChildSplitter {
             if (line.isEmpty()) {
                 continue;
             }
-            if (PART_PATTERN.matcher(line).matches()) {
-                currentPart = line;
+            if (isHeadingLine(PART_PATTERN, line)) {
+                currentPart = normalizeHeadingTitle(line);
+                currentChapter = "";
+                currentSection = "";
                 continue;
             }
-            if (CHAPTER_PATTERN.matcher(line).matches()) {
-                currentChapter = line;
+            if (isHeadingLine(CHAPTER_PATTERN, line)) {
+                currentChapter = normalizeHeadingTitle(line);
+                currentSection = "";
+                continue;
+            }
+            if (isHeadingLine(SECTION_PATTERN, line)) {
+                currentSection = normalizeHeadingTitle(line);
                 continue;
             }
 
@@ -154,7 +167,7 @@ public class LawParentChildSplitter {
                     activeArticleNo = "第" + mainCn + "条" + (subCn != null ? "之" + subCn : "");
                     activeSeq = candidateSeq;
                     activePart = currentPart;
-                    activeChapter = currentChapter;
+                    activeChapter = formatChapterTitle(currentChapter, currentSection);
                     activeBody = new StringBuilder(line);
                     lastSeq = candidateSeq;
                     continue;
@@ -268,41 +281,90 @@ public class LawParentChildSplitter {
                 .build();
     }
 
-    private List<LawChildChunk> splitParentToChildren(LawParentChunk parent) {
+    public List<LawChildChunk> splitParentToChildren(LawParentChunk parent) {
         List<LawChildChunk> children = new ArrayList<>();
         String headerPrefix = buildHeaderPrefix(parent);
-        String fullText = parent.getFullText();
+        String fullText = parent.getFullText() == null ? "" : parent.getFullText().trim();
+        String bodyWithoutArticleNo = stripLeadingArticleNo(fullText, parent.getArticleNo());
 
-        if (fullText.length() <= CHILD_SPLIT_THRESHOLD) {
-            children.add(buildChild(parent, 1, headerPrefix + "第1款：" + fullText));
+        String[] rawParagraphs = bodyWithoutArticleNo.split("\n");
+        List<String> paragraphs = new ArrayList<>();
+        for (String rp : rawParagraphs) {
+            String p = rp.trim();
+            if (!p.isEmpty()) {
+                paragraphs.add(p);
+            }
+        }
+        if (paragraphs.isEmpty()) {
             return children;
         }
 
-        String[] paragraphs = fullText.split("\n");
-        String leadIn = "";
-        int clauseNo = 1;
-        for (String rawP : paragraphs) {
-            String p = rawP.trim();
-            if (p.isEmpty()) {
+        boolean hasEnumItems = paragraphs.stream().anyMatch(p -> ENUM_ITEM_PATTERN.matcher(p).find());
+        boolean shouldSplit = fullText.length() > CHILD_SPLIT_THRESHOLD
+                || (hasEnumItems && fullText.length() > ENUM_SPLIT_THRESHOLD)
+                || (paragraphs.size() >= 3 && fullText.length() > MULTI_CLAUSE_SPLIT_THRESHOLD);
+
+        if (!shouldSplit || paragraphs.size() == 1) {
+            children.add(buildChild(parent, 1, headerPrefix + bodyWithoutArticleNo));
+            return children;
+        }
+
+        // 严格按《立法技术规范》区分「款」与「项」：
+        // 1) 仅非列举自然段递增款号（第1款、第2款...）；
+        // 2) 冒号引导句若紧跟（一）（二）列举项，只注入到后续各项（不单独生成空壳子块），且各项共享同一款号；
+        // 3) 若正文自身已显式以“第X款”开头，不重复追加款号标签。
+        int childSeq = 1;
+        int clauseNo = 0;
+        String activeLeadIn = "";
+        int leadInClauseNo = 0;
+
+        for (int i = 0; i < paragraphs.size(); i++) {
+            String p = paragraphs.get(i);
+            boolean isEnum = ENUM_ITEM_PATTERN.matcher(p).find();
+
+            if (isEnum) {
+                int targetClause = leadInClauseNo > 0 ? leadInClauseNo : Math.max(1, clauseNo);
+                String content = activeLeadIn.isEmpty() ? p : (activeLeadIn + "\n" + p);
+                String label = buildClauseLabel(targetClause, content);
+                children.add(buildChild(parent, childSeq++, headerPrefix + label + content));
                 continue;
             }
-            if (p.endsWith("：") || p.endsWith(":")) {
-                leadIn = p;
-                children.add(buildChild(parent, clauseNo, headerPrefix + "第" + clauseNo + "款：" + p));
-                clauseNo++;
-                continue;
-            }
-            String body;
-            if (!leadIn.isEmpty() && ENUM_ITEM_PATTERN.matcher(p).find()) {
-                body = leadIn + "\n" + p;
-            } else {
-                leadIn = "";
-                body = p;
-            }
-            children.add(buildChild(parent, clauseNo, headerPrefix + "第" + clauseNo + "款：" + body));
+
             clauseNo++;
+            boolean nextIsEnum = (i + 1 < paragraphs.size())
+                    && ENUM_ITEM_PATTERN.matcher(paragraphs.get(i + 1)).find();
+            if ((p.endsWith("：") || p.endsWith(":")) && nextIsEnum) {
+                activeLeadIn = p;
+                leadInClauseNo = clauseNo;
+                continue;
+            }
+
+            activeLeadIn = "";
+            leadInClauseNo = 0;
+            String label = buildClauseLabel(clauseNo, p);
+            children.add(buildChild(parent, childSeq++, headerPrefix + label + p));
         }
         return children;
+    }
+
+    private String stripLeadingArticleNo(String fullText, String articleNo) {
+        if (fullText == null || fullText.isEmpty() || articleNo == null || articleNo.isBlank()) {
+            return fullText == null ? "" : fullText;
+        }
+        if (fullText.startsWith(articleNo)) {
+            String rest = fullText.substring(articleNo.length());
+            if (rest.isEmpty() || Character.isWhitespace(rest.charAt(0))) {
+                return rest.stripLeading();
+            }
+        }
+        return fullText;
+    }
+
+    private String buildClauseLabel(int clauseNo, String content) {
+        if (content != null && EXPLICIT_CLAUSE_PREFIX.matcher(content).find()) {
+            return "";
+        }
+        return "第" + clauseNo + "款：";
     }
 
     private String buildHeaderPrefix(LawParentChunk parent) {
@@ -362,15 +424,64 @@ public class LawParentChildSplitter {
         return auditMissingArticleSeqs(parents.stream().map(LawParentChunk::getArticleSeq).toList());
     }
 
+    private boolean isHeadingLine(Pattern pattern, String line) {
+        if (line == null || line.isEmpty() || !pattern.matcher(line).matches()) {
+            return false;
+        }
+        char last = line.charAt(line.length() - 1);
+        return last != '。' && last != '；' && last != '：' && last != '？' && last != '！'
+                && last != ';' && last != ':' && last != '.';
+    }
+
+    /**
+     * 清洗编/章/节标题内部的公文拉宽空格：保留“第一章 ”与标题名之间的单空格，
+     * 消除标题名内部汉字之间的排版空格（如“第一章 总  则”→“第一章 总则”、“第一节 调  查”→“第一节 调查”），
+     * 避免 IK 分词器与 Embedding Tokenizer 把“总则/调查/决定/执行/附则”拆碎成单字。
+     */
+    private String normalizeHeadingTitle(String line) {
+        if (line == null || line.isBlank()) {
+            return "";
+        }
+        String trimmed = line.trim();
+        int splitIdx = -1;
+        for (int i = 0; i < trimmed.length(); i++) {
+            if (Character.isWhitespace(trimmed.charAt(i))) {
+                splitIdx = i;
+                break;
+            }
+        }
+        if (splitIdx < 0) {
+            return trimmed;
+        }
+        String prefix = trimmed.substring(0, splitIdx);
+        String title = trimmed.substring(splitIdx).trim().replaceAll("(?<=[\\u4e00-\\u9fa5])\\s+(?=[\\u4e00-\\u9fa5])", "");
+        return title.isEmpty() ? prefix : (prefix + " " + title);
+    }
+
+    private String formatChapterTitle(String chapter, String section) {
+        String c = chapter == null ? "" : chapter.trim();
+        String s = section == null ? "" : section.trim();
+        String combined;
+        if (!c.isEmpty() && !s.isEmpty()) {
+            combined = c + " / " + s;
+        } else {
+            combined = !c.isEmpty() ? c : s;
+        }
+        return combined.length() > 250 ? combined.substring(0, 250) : combined;
+    }
+
     private double computeCharLossRate(String cleanText, List<LawParentChunk> parents) {
         if (cleanText == null || cleanText.isBlank()) {
             return 0.0;
         }
-        // 只统计条文正文（排除开头法律标题/编章标题行）时的字符守恒率
+        // 只统计条文正文（排除开头法律标题/编章节标题行）时的字符守恒率
         int totalBodyChars = 0;
         for (String line : cleanText.split("\n")) {
             String t = line.trim();
-            if (t.isEmpty() || PART_PATTERN.matcher(t).matches() || CHAPTER_PATTERN.matcher(t).matches()) {
+            if (t.isEmpty()
+                    || isHeadingLine(PART_PATTERN, t)
+                    || isHeadingLine(CHAPTER_PATTERN, t)
+                    || isHeadingLine(SECTION_PATTERN, t)) {
                 continue;
             }
             totalBodyChars += t.length();

@@ -370,6 +370,7 @@
                   <div style="display:flex;gap:4px;flex-wrap:wrap;">
                     <button class="btn btn-sm" @click="inspectLawChunks(d.id)">查看切片</button>
                     <button v-if="d.status==='DRAFT'" class="btn btn-sm btn-primary" :disabled="lawBusy" @click="publishLaw(d.id)">发布(Diff)</button>
+                    <button class="btn btn-sm btn-danger" :disabled="lawBusy" @click="deleteLawDoc(d)">删除</button>
                   </div>
                 </td>
               </tr>
@@ -430,7 +431,7 @@
 
         <div v-if="chunkInspect.doc.auditMissingNos" class="status-banner info">
           <span>
-            <strong>条号连续性审计告警（节选文档正常跳号，完整法规请排查漏切）：</strong>{{ chunkInspect.doc.auditMissingNos }}
+            <strong>条号连续性审计告警：</strong>{{ chunkInspect.doc.auditMissingNos }}
             <span v-if="chunkInspect.doc.status==='DRAFT'"> — 可点击右上角「+ 手动补录缺失条文」或下方「编辑本条」在线修补</span>
           </span>
         </div>

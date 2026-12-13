@@ -131,6 +131,7 @@ public class LawDocParser {
                 .replace("\u3000", " ")
                 .replace("\u200B", "")
                 .replace("\uFEFF", "")
+                .replaceAll(" {2,}", " ")
                 .trim();
     }
 

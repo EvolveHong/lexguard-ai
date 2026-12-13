@@ -190,13 +190,10 @@ public class LawVersionService {
                 }
             }
 
-            // 新增或修改条文：切子块并加入待 Embedding 列表
-            LawSplitReport singleSplit = splitter.split(
-                    dp.getLawCode(), dp.getLawName(), dp.getVersion(), draftDoc.getDocType(),
-                    dp.getEffectiveDate().toString(), dp.getExpireDate().toString(), dp.getFullText()
-            );
+            // 新增或修改条文：保留完整章节元数据直接拆子块并加入待 Embedding 列表
+            List<LawChildChunk> splitChildren = splitter.splitParentToChildren(parentChunk);
             int idx = 1;
-            for (LawChildChunk child : singleSplit.getChildren()) {
+            for (LawChildChunk child : splitChildren) {
                 child.setChildId(dp.getParentId() + "_C" + idx++);
                 child.setParentId(dp.getParentId());
                 child.setStatus("DRAFT");
@@ -338,19 +335,18 @@ public class LawVersionService {
             List<LawChildChunk> children = esChildrenByParent.get(p.getParentId());
             boolean fromEs = children != null && !children.isEmpty();
             if (!fromEs) {
-                // DRAFT 态实时预览切分出的子块（含引导句与《法名》前缀注入）
-                LawSplitReport preview = splitter.split(
-                        p.getLawCode(), p.getLawName(), p.getVersion(), doc.getDocType(),
-                        p.getEffectiveDate().toString(), p.getExpireDate().toString(), p.getFullText()
-                );
+                // DRAFT 态实时预览切分出的子块（完整保留章/节前缀、款项层级与冒号引导句注入）
+                List<LawChildChunk> previewChildren = splitter.splitParentToChildren(toDraftParentChunk(p));
                 int idx = 1;
                 children = new ArrayList<>();
-                for (LawChildChunk c : preview.getChildren()) {
+                for (LawChildChunk c : previewChildren) {
                     c.setChildId(p.getParentId() + "_C" + idx++);
                     c.setParentId(p.getParentId());
                     c.setStatus(p.getStatus());
                     children.add(c);
                 }
+            } else {
+                children.sort((a, b) -> compareChildId(a.getChildId(), b.getChildId()));
             }
 
             List<Map<String, Object>> childViews = new ArrayList<>();
@@ -506,6 +502,51 @@ public class LawVersionService {
         return inspectDocChunks(docId);
     }
 
+    /**
+     * 删除指定法律版本：
+     * - DRAFT 草稿态：直接物理清理 MySQL 草稿主表与父条文；
+     * - ACTIVE / DEPRECATED 已发布/归档态：默认拦截防误删；显式传入 force=true 时同步清理 MySQL 与 ES 父子索引。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public Map<String, Object> deleteLawVersion(Long docId, boolean force) throws IOException {
+        LawDocEntity doc = lawDocMapper.selectById(docId);
+        if (doc == null) {
+            throw new BizException(404, "未找到法律文档 docId=" + docId);
+        }
+        if (!"DRAFT".equals(doc.getStatus()) && !force) {
+            throw new BizException("版本 " + doc.getLawCode() + "@" + doc.getVersion()
+                    + " 处于 " + doc.getStatus() + " 状态，默认禁止直接删除；如需彻底清理 MySQL 与 ES 索引请确认强制删除");
+        }
+
+        long deletedEsDocs = 0L;
+        if (!"DRAFT".equals(doc.getStatus())) {
+            var esResp = esClient.deleteByQuery(d -> d
+                    .index(LexGuardConstants.ES_IDX_LAW_PARENT, LexGuardConstants.ES_IDX_LAW_CHILD)
+                    .query(q -> q.bool(b -> b
+                            .filter(f -> f.term(t -> t.field("law_code").value(doc.getLawCode())))
+                            .filter(f -> f.term(t -> t.field("version").value(doc.getVersion())))
+                    ))
+                    .refresh(true));
+            deletedEsDocs = esResp.deleted() == null ? 0L : esResp.deleted();
+        }
+
+        int deletedMysqlParents = lawParentMapper.delete(new LambdaQueryWrapper<LawParentEntity>()
+                .eq(LawParentEntity::getLawCode, doc.getLawCode())
+                .eq(LawParentEntity::getVersion, doc.getVersion()));
+        lawDocMapper.deleteById(docId);
+
+        log.info("Deleted law version {}@{} (status={}, force={}): mysqlParents={}, esDocs={}",
+                doc.getLawCode(), doc.getVersion(), doc.getStatus(), force, deletedMysqlParents, deletedEsDocs);
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("docId", docId);
+        result.put("lawCode", doc.getLawCode());
+        result.put("version", doc.getVersion());
+        result.put("deletedMysqlParents", deletedMysqlParents);
+        result.put("deletedEsDocs", deletedEsDocs);
+        return result;
+    }
+
     private LawDocEntity requireDraftDoc(Long docId) {
         LawDocEntity doc = lawDocMapper.selectById(docId);
         if (doc == null) {
@@ -530,12 +571,31 @@ public class LawVersionService {
         lawDocMapper.updateById(doc);
     }
 
+    private int compareChildId(String a, String b) {
+        return Integer.compare(extractChildSeq(a), extractChildSeq(b));
+    }
+
+    private int extractChildSeq(String childId) {
+        if (childId == null) {
+            return 0;
+        }
+        int idx = childId.lastIndexOf("_C");
+        if (idx < 0) {
+            return 0;
+        }
+        try {
+            return Integer.parseInt(childId.substring(idx + 2));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     private Map<String, List<LawChildChunk>> loadEsChildrenByVersion(String lawCode, String version) {
         Map<String, List<LawChildChunk>> grouped = new HashMap<>();
         try {
             SearchResponse<LawChildChunk> resp = esClient.search(s -> s
                             .index(LexGuardConstants.ES_IDX_LAW_CHILD)
-                            .size(1000)
+                            .size(5000)
                             .query(q -> q.bool(b -> b
                                     .filter(f -> f.term(t -> t.field("law_code").value(lawCode)))
                                     .filter(f -> f.term(t -> t.field("version").value(version)))

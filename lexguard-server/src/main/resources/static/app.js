@@ -535,6 +535,27 @@ createApp({
       }
     }
 
+    async function deleteLawDoc(doc) {
+      const isDraft = doc.status === 'DRAFT';
+      const tip = isDraft
+        ? `确认删除草稿版本「${doc.lawName}（${doc.lawCode}@${doc.version}）」吗？`
+        : `⚠️ 版本「${doc.lawName}（${doc.lawCode}@${doc.version}）」当前处于 ${doc.status} 状态！\n强制删除将同步清理 MySQL 与 ES 中的全部父子切片和 1024 维向量，确认彻底删除吗？`;
+      if (!confirm(tip)) return;
+      lawBusy.value = true;
+      try {
+        const res = await apiJson(`/api/law/${doc.id}?force=${!isDraft}`, { method: 'DELETE' });
+        if (chunkInspect.value && chunkInspect.value.doc.id === doc.id) {
+          chunkInspect.value = null;
+        }
+        lawUploadMsg.value = `已删除法规版本 ${res.lawCode}@${res.version}（清理 MySQL 父条文 ${res.deletedMysqlParents} 条，ES 父子索引 ${res.deletedEsDocs} 条）。`;
+        await loadLawDocs();
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        lawBusy.value = false;
+      }
+    }
+
     async function runLawSearch() {
       if (!lawSearch.query.trim()) return;
       lawSearch.loading = true;
@@ -643,7 +664,7 @@ createApp({
       qaState, sendQaStream, stopQaStream,
       lawDocs, lawStats, chunkInspect, chunkFilter, filteredInspectParents, inspectLawChunks,
       draftEditModal, openDraftParentModal, saveDraftParent, deleteDraftParent,
-      lawBusy, lawUploadMsg, lawFileInput, lawForm, lawSearch, loadLawDocs, uploadLawFile, publishLaw, runLawSearch,
+      lawBusy, lawUploadMsg, lawFileInput, lawForm, lawSearch, loadLawDocs, uploadLawFile, publishLaw, deleteLawDoc, runLawSearch,
       graphState, svgGraph, openGraphTab, loadCaseGraph, nodeColor, nodeNameById,
       typoList, typoForm, evalSamples, evalRunning, evalReport, openDictEvalTab, addTypoRule, deleteTypoRule, runEvalSuite
     };

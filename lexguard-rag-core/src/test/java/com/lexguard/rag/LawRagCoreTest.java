@@ -70,6 +70,67 @@ class LawRagCoreTest {
     }
 
     @Test
+    void splitterShouldNotSwallowVerbStartedArticlesAndShouldCascadeChapterSection() {
+        String sample = """
+                第二章 处罚的种类和适用
+                第十条 处罚种类包括警告、罚款、拘留。
+                第十一条 办理案件所查获的违禁品应当依法收缴处理。
+                第三章 违法行为和处罚
+                第一节 调  查
+                第十二条 执行本节措施时，应当遵循法定程序。
+                第三章规定的加重情形依法适用。
+                第四章 附  则
+                第十三条 处罚决定应当依法公开接受监督。
+                """;
+
+        LawSplitReport r = splitter.split(
+                "DEMO_CASCADE", "示例处罚法", "v1", "STATUTE",
+                "2026-01-01", "9999-12-31", sample
+        );
+
+        assertThat(r.getArticleCount()).isEqualTo(4);
+        assertThat(r.getMissingArticleNos()).isEmpty();
+        assertThat(r.getParents().get(1).getArticleNo()).isEqualTo("第十一条");
+        assertThat(r.getParents().get(1).getChapterTitle()).isEqualTo("第二章 处罚的种类和适用");
+        assertThat(r.getParents().get(2).getChapterTitle()).isEqualTo("第三章 违法行为和处罚 / 第一节 调查");
+        // 正文中的“第三章规定的加重情形依法适用。”不得被误吞为章节标题
+        assertThat(r.getParents().get(2).getFullText()).contains("第三章规定的加重情形依法适用。");
+        // 进入新章第四章时必须清空旧节，同时公文拉宽空格“附  则”应规范为“附则”
+        assertThat(r.getParents().get(3).getChapterTitle()).isEqualTo("第四章 附则");
+    }
+
+    @Test
+    void splitterShouldDistinguishClausesAndItemsWithoutEmptyLeadInOrDuplicateArticleNo() {
+        String multiClauseAndItems = """
+                第五章 执法监督
+                第一百三十九条 人民警察办理治安案件，有下列行为之一的，依法给予处分；构成犯罪的，依法追究刑事责任：
+                （一）刑讯逼供、体罚、打骂、虐待、侮辱他人的；
+                （二）超过询问查证的时间限制人身自由的；
+                （三）不执行罚款决定与罚款收缴分离制度或者不按规定将罚没的财物上缴国库或者依法处理的；
+                （四）私分、侵占、挪用、故意损毁所收缴、追缴、扣押的财物的；
+                （五）剪接、删改、损毁、丢失办理治安案件的同步录音录像资料的。
+                办理治安案件的公安机关有前款所列行为的，对负有责任的领导人员和直接责任人员，依法给予处分。
+                """;
+
+        LawSplitReport r = splitter.split(
+                "DEMO_CLAUSE", "治安管理处罚法", "2026_v1", "STATUTE",
+                "2026-01-01", "9999-12-31", multiClauseAndItems
+        );
+
+        // 应产出 6 个子块：5 个第1款（含冒号引导句+各项）+ 1 个第2款，绝不产出空壳引导句也不把（一）标成第2款
+        assertThat(r.getChildren()).hasSize(6);
+        assertThat(r.getChildren().get(0).getText())
+                .startsWith("《治安管理处罚法》第五章 执法监督 第一百三十九条 第1款：人民警察办理治安案件")
+                .contains("（一）刑讯逼供")
+                .doesNotContain("第一百三十九条 第1款：第一百三十九条");
+        assertThat(r.getChildren().get(4).getText())
+                .startsWith("《治安管理处罚法》第五章 执法监督 第一百三十九条 第1款：")
+                .contains("（五）剪接、删改");
+        assertThat(r.getChildren().get(5).getText())
+                .startsWith("《治安管理处罚法》第五章 执法监督 第一百三十九条 第2款：办理治安案件的公安机关有前款所列行为的");
+    }
+
+    @Test
     void citationVerifierShouldVerifyRealQuoteAndRejectHallucination() {
         LawSearchHit hit = LawSearchHit.builder()
                 .parentId("LAW_ZAGL_CF_2012_v1_ART70")

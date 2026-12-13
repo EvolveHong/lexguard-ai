@@ -98,6 +98,12 @@ public class LawKnowledgeController {
         return ApiResponse.ok(lawVersionService.publishVersion(docId));
     }
 
+    @DeleteMapping("/{docId}")
+    public ApiResponse<Map<String, Object>> deleteDoc(@PathVariable Long docId,
+                                                      @RequestParam(defaultValue = "false") boolean force) throws IOException {
+        return ApiResponse.ok(lawVersionService.deleteLawVersion(docId, force));
+    }
+
     @GetMapping("/search")
     public ApiResponse<LawSearchTrace> search(
             @RequestParam String query,
