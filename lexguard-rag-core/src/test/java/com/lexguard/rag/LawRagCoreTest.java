@@ -1,5 +1,6 @@
 package com.lexguard.rag;
 
+import com.lexguard.rag.client.BailianQueryRewriteClient;
 import com.lexguard.rag.model.LawCitationVerifyResult;
 import com.lexguard.rag.model.LawSearchHit;
 import com.lexguard.rag.model.LawSplitReport;
@@ -148,5 +149,12 @@ class LawRagCoreTest {
 
         LawCitationVerifyResult fake = verifier.verify("第九百九十九条 凡打麻将一律没收全部房产并判处无期徒刑。", List.of(hit));
         assertThat(fake.isVerified()).isFalse();
+
+        // 验证 Query Rewrite 禁猜条号兜底清洗：用户未提条号时自动剥离模型猜出的条号，用户主动提及则保留
+        assertThat(BailianQueryRewriteClient.sanitizeArticleGuess("依据治安管理处罚法第七十条及刑法第303条处罚", false))
+                .doesNotContain("第七十条")
+                .doesNotContain("第303条");
+        assertThat(BailianQueryRewriteClient.sanitizeArticleGuess("治安管理处罚法第八十二条赌博处罚", true))
+                .contains("第八十二条");
     }
 }

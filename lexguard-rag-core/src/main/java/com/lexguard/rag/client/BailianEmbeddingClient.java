@@ -50,7 +50,7 @@ public class BailianEmbeddingClient {
             EmbeddingResponse resp = embeddingModel.call(new EmbeddingRequest(batch, options));
 
             List<Embedding> sorted = new ArrayList<>(resp.getResults());
-            sorted.sort(Comparator.comparingInt(e -> e.getIndex() == null ? 0 : e.getIndex()));
+            sorted.sort(Comparator.comparingInt(Embedding::getIndex));
 
             for (Embedding emb : sorted) {
                 float[] raw = emb.getOutput();

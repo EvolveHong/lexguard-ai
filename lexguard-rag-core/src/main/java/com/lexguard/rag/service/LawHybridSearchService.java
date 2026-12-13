@@ -69,7 +69,8 @@ public class LawHybridSearchService {
         Map<String, Integer> knnRankByParent = new LinkedHashMap<>();
 
         try {
-            bm25RankByParent = recallBm25(rewrittenQuery, activeFilters);
+            // BM25 路：结合 rewrittenQuery（主语义）与高权重 keywords（精准法言法语要件词 boost=2.0）双管齐下
+            bm25RankByParent = recallBm25(rewrittenQuery, keywords, activeFilters);
         } catch (Exception e) {
             log.warn("BM25 recall failed: {}", e.getMessage());
         }
@@ -179,15 +180,30 @@ public class LawHybridSearchService {
         );
     }
 
-    private Map<String, Integer> recallBm25(String queryText, List<Query> filters) throws IOException {
+    private Map<String, Integer> recallBm25(String queryText,
+                                            List<String> keywords,
+                                            List<Query> filters) throws IOException {
+        String keywordText = (keywords == null || keywords.isEmpty())
+                ? ""
+                : String.join(" ", keywords).trim();
+
         SearchResponse<LawChildChunk> resp = esClient.search(s -> s
                         .index(LexGuardConstants.ES_IDX_LAW_CHILD)
                         .size(RECALL_TOP_N)
                         .source(src -> src.filter(f -> f.excludes("embedding")))
-                        .query(q -> q.bool(b -> b
-                                .must(m -> m.match(mt -> mt.field("text").query(queryText)))
-                                .filter(filters)
-                        )),
+                        .query(q -> q.bool(b -> {
+                            b.filter(filters);
+                            if (keywordText.isEmpty()) {
+                                b.must(m -> m.match(mt -> mt.field("text").query(queryText)));
+                            } else {
+                                b.must(m -> m.bool(sb -> sb
+                                        .should(sh -> sh.match(mt -> mt.field("text").query(queryText).boost(1.0f)))
+                                        .should(sh -> sh.match(mt -> mt.field("text").query(keywordText).boost(2.0f)))
+                                        .minimumShouldMatch("1")
+                                ));
+                            }
+                            return b;
+                        })),
                 LawChildChunk.class);
 
         Map<String, Integer> rankMap = new LinkedHashMap<>();
