@@ -1,0 +1,18 @@
+# Nacos 公共共享配置（Data ID: lexguard-common.yaml | Group: LEXGUARD_GROUP）
+# 由 lexguard-server(8081) 与 lexguard-mcp-server(8082) 共同加载并支持热更新
+# 安全规范：敏感密钥（DASHSCOPE_API_KEY / MYSQL_PASS）严禁明文写入配置中心，继续通过环境变量/.env注入
+
+lexguard:
+  es:
+    uri: http://127.0.0.1:9200
+    auto-init: true
+  neo4j:
+    uri: bolt://127.0.0.1:7687
+    username: neo4j
+    password: ${NEO4J_PASS:lexguard1234}
+  llm:
+    reasoning-model: qwen4-35b-a3b
+    light-model: qwen-flash
+    embedding-model: text-embedding-v4
+    embedding-dimensions: 1024
+    rerank-model: qwen3-rerank

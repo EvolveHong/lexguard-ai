@@ -139,7 +139,7 @@ public class ServerInfraConfig {
 
     @PostConstruct
     void logConfig() {
-        log.info("LexGuard Server infra initialized: nacos={}, neo4j={}",
-                props.getNacos().getServerAddr(), props.getNeo4j().getUri());
+        log.info("LexGuard Server infra initialized: neo4j={}, promptDataId={}@{}",
+                props.getNeo4j().getUri(), props.getNacos().getPromptDataId(), props.getNacos().getGroup());
     }
 }

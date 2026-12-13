@@ -1,25 +1,25 @@
 package com.lexguard.server.service;
 
-import com.alibaba.nacos.api.NacosFactory;
+import com.alibaba.cloud.nacos.NacosConfigManager;
 import com.alibaba.nacos.api.config.ConfigService;
 import com.alibaba.nacos.api.config.listener.Listener;
 import com.lexguard.server.config.LexGuardServerProperties;
 import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.yaml.snakeyaml.Yaml;
 
 import java.util.Map;
-import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
 /**
- * Nacos Prompt 热更新管理器：
- * 监听 lexguard-prompts.yaml（Group: LEXGUARD_GROUP），不重启应用即时生效；
- * 若 Nacos 临时不可达自动保留内存快照或回退内置默认模板。
+ * Spring Cloud Alibaba 标准 Nacos Prompt 热更新管理器：
+ * - 注入框架托管的 NacosConfigManager（无需手写 NacosFactory 与手动关停）；
+ * - 对大段多行 Prompt 模板（lexguard-prompts.yaml）使用独立 ConfigService.addListener + YAML 合法性校验 + 原子内存快照替换，
+ *   兼顾标准 Spring Cloud 配置中心集成与防脏配置覆盖（避开 @RefreshScope 代理重建风险）。
  */
 @Slf4j
 @Service
@@ -27,18 +27,20 @@ import java.util.concurrent.Executor;
 public class NacosPromptManager {
 
     private final LexGuardServerProperties props;
+    private final ObjectProvider<NacosConfigManager> nacosConfigManagerProvider;
     private final Map<String, String> promptCache = new ConcurrentHashMap<>();
     private final Map<String, String> versionCache = new ConcurrentHashMap<>();
-    private ConfigService configService;
 
     @PostConstruct
     public void init() {
         loadFallbackDefaults();
+        NacosConfigManager manager = nacosConfigManagerProvider.getIfAvailable();
+        if (manager == null) {
+            log.warn("NacosConfigManager bean not available, using built-in fallback prompts.");
+            return;
+        }
         try {
-            Properties nacosProps = new Properties();
-            nacosProps.put("serverAddr", props.getNacos().getServerAddr());
-            this.configService = NacosFactory.createConfigService(nacosProps);
-
+            ConfigService configService = manager.getConfigService();
             String dataId = props.getNacos().getPromptDataId();
             String group = props.getNacos().getGroup();
             String content = configService.getConfig(dataId, group, 5000);
@@ -60,20 +62,10 @@ public class NacosPromptManager {
                     }
                 }
             });
-            log.info("NacosPromptManager connected to {} ({}@{}), loaded {} templates.",
-                    props.getNacos().getServerAddr(), dataId, group, promptCache.size());
+            log.info("NacosPromptManager attached to managed NacosConfigManager ({}@{}), loaded {} templates.",
+                    dataId, group, promptCache.size());
         } catch (Exception e) {
             log.warn("Nacos unavailable on startup, using built-in default prompts: {}", e.getMessage());
-        }
-    }
-
-    @PreDestroy
-    public void destroy() {
-        if (configService != null) {
-            try {
-                configService.shutDown();
-            } catch (Exception ignored) {
-            }
         }
     }
 
@@ -98,10 +90,12 @@ public class NacosPromptManager {
             Yaml yaml = new Yaml();
             Object loaded = yaml.load(yamlContent);
             if (!(loaded instanceof Map<?, ?> root)) {
+                log.warn("Rejected invalid Prompt YAML from Nacos (root is not a Map), keeping previous snapshot.");
                 return;
             }
             Object promptsObj = root.get("prompts");
             if (!(promptsObj instanceof Map<?, ?> promptsMap)) {
+                log.warn("Rejected invalid Prompt YAML from Nacos (missing 'prompts' section), keeping previous snapshot.");
                 return;
             }
             for (Map.Entry<?, ?> entry : promptsMap.entrySet()) {
@@ -116,7 +110,7 @@ public class NacosPromptManager {
                 }
             }
         } catch (Exception e) {
-            log.error("Failed to parse Nacos prompt YAML: {}", e.getMessage());
+            log.error("Rejected malformed Nacos prompt YAML, keeping previous valid snapshot: {}", e.getMessage());
         }
     }
 

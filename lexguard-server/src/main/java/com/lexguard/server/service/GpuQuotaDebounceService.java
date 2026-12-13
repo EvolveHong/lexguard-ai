@@ -14,6 +14,8 @@ import org.redisson.api.RScript;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.StringCodec;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.cloud.context.environment.EnvironmentChangeEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -83,6 +85,19 @@ public class GpuQuotaDebounceService {
         syncPoolCapacity("global", LexGuardConstants.REDIS_QUOTA_GLOBAL, props.getQuota().getGlobal());
         syncPoolCapacity("manual", LexGuardConstants.REDIS_QUOTA_MANUAL, props.getQuota().getManual());
         syncPoolCapacity("qa", LexGuardConstants.REDIS_QUOTA_QA, props.getQuota().getQa());
+    }
+
+    /**
+     * 监听 Spring Cloud Alibaba Nacos 配置热刷新事件：
+     * 运维在 Nacos 控制台修改 lexguard-server.yaml 中的 lexguard.quota.* 后，自动触发集群幂等热扩缩 Redisson 信号量。
+     */
+    @EventListener(EnvironmentChangeEvent.class)
+    public void onNacosConfigRefreshed(EnvironmentChangeEvent event) {
+        boolean quotaChanged = event.getKeys().stream().anyMatch(k -> k.startsWith("lexguard.quota."));
+        if (quotaChanged) {
+            log.info("Detected Nacos quota change {}, syncing Redisson semaphore pools...", event.getKeys());
+            initPools();
+        }
     }
 
     @PreDestroy

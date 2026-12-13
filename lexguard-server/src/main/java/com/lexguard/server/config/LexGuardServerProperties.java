@@ -28,7 +28,6 @@ public class LexGuardServerProperties {
 
     @Data
     public static class NacosProps {
-        private String serverAddr = "127.0.0.1:8848";
         private String promptDataId = "lexguard-prompts.yaml";
         private String group = "LEXGUARD_GROUP";
     }
