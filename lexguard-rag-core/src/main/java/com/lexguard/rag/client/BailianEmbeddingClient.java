@@ -1,36 +1,32 @@
 package com.lexguard.rag.client;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.lexguard.rag.config.LexGuardLlmProperties;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.ai.embedding.Embedding;
+import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.ai.embedding.EmbeddingRequest;
+import org.springframework.ai.embedding.EmbeddingResponse;
+import org.springframework.ai.openai.OpenAiEmbeddingOptions;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestClient;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 
 /**
- * 阿里云百炼 text-embedding-v4 客户端（OpenAI 兼容接口，MRL 1024 维，自动按 10 条分批防接口限额）。
+ * 基于 Spring AI 1.1 {@link EmbeddingModel} 的向量化客户端（text-embedding-v4，MRL 1024 维）：
+ * 外层保留百炼单次最多 10 条输入的分批保护。
  */
 @Component
 public class BailianEmbeddingClient {
 
     private static final int MAX_BATCH_SIZE = 10;
 
+    private final EmbeddingModel embeddingModel;
     private final LexGuardLlmProperties props;
-    private final RestClient restClient;
 
-    public BailianEmbeddingClient(LexGuardLlmProperties props) {
+    public BailianEmbeddingClient(EmbeddingModel embeddingModel, LexGuardLlmProperties props) {
+        this.embeddingModel = embeddingModel;
         this.props = props;
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(Duration.ofSeconds(5));
-        factory.setReadTimeout(Duration.ofSeconds(20));
-        this.restClient = RestClient.builder().requestFactory(factory).build();
     }
 
     public List<Float> embed(String text) {
@@ -42,36 +38,25 @@ public class BailianEmbeddingClient {
         if (texts == null || texts.isEmpty()) {
             return List.of();
         }
-        String url = trimSlash(props.getBaseUrl()) + "/embeddings";
-        List<List<Float>> allVectors = new ArrayList<>(texts.size());
+        OpenAiEmbeddingOptions options = OpenAiEmbeddingOptions.builder()
+                .model(props.getEmbeddingModel())
+                .dimensions(props.getEmbeddingDimensions())
+                .build();
 
+        List<List<Float>> allVectors = new ArrayList<>(texts.size());
         for (int start = 0; start < texts.size(); start += MAX_BATCH_SIZE) {
             int end = Math.min(start + MAX_BATCH_SIZE, texts.size());
-            List<String> batch = texts.subList(start, end);
-            Map<String, Object> body = Map.of(
-                    "model", props.getEmbeddingModel(),
-                    "input", batch,
-                    "dimensions", props.getEmbeddingDimensions()
-            );
-            JsonNode root = restClient.post()
-                    .uri(url)
-                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + props.getApiKey())
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(body)
-                    .retrieve()
-                    .body(JsonNode.class);
+            List<String> batch = new ArrayList<>(texts.subList(start, end));
+            EmbeddingResponse resp = embeddingModel.call(new EmbeddingRequest(batch, options));
 
-            if (root == null || !root.has("data") || !root.get("data").isArray()) {
-                throw new IllegalStateException("Unexpected embedding response from Bailian: " + root);
-            }
-            List<JsonNode> items = new ArrayList<>();
-            root.get("data").forEach(items::add);
-            items.sort(Comparator.comparingInt(n -> n.path("index").asInt()));
+            List<Embedding> sorted = new ArrayList<>(resp.getResults());
+            sorted.sort(Comparator.comparingInt(e -> e.getIndex() == null ? 0 : e.getIndex()));
 
-            for (JsonNode item : items) {
-                List<Float> vec = new ArrayList<>(props.getEmbeddingDimensions());
-                for (JsonNode val : item.path("embedding")) {
-                    vec.add((float) val.asDouble());
+            for (Embedding emb : sorted) {
+                float[] raw = emb.getOutput();
+                List<Float> vec = new ArrayList<>(raw.length);
+                for (float v : raw) {
+                    vec.add(v);
                 }
                 allVectors.add(vec);
             }
@@ -93,9 +78,5 @@ public class BailianEmbeddingClient {
         }
         double denom = Math.sqrt(normA) * Math.sqrt(normB);
         return denom == 0.0 ? 0.0 : dot / denom;
-    }
-
-    private String trimSlash(String url) {
-        return url != null && url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
     }
 }

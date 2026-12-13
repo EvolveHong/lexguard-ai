@@ -26,9 +26,11 @@ spring:
       api-key: ${DASHSCOPE_API_KEY:placeholder}
       base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
       chat:
+        completions-path: /chat/completions
         options:
           model: ${lexguard.llm.light-model:qwen-flash}
       embedding:
+        embeddings-path: /embeddings
         options:
           model: ${lexguard.llm.embedding-model:text-embedding-v4}
           dimensions: ${lexguard.llm.embedding-dimensions:1024}
