@@ -1,0 +1,7 @@
+# Nacos 纯薄层 MCP 协议网关配置（Data ID: lexguard-mcp-server.yaml | Group: LEXGUARD_GROUP）
+# 0 数据库 / 0 ES / 0 Neo4j / 0 AI 大模型依赖
+
+lexguard:
+  downstream:
+    biz-url: http://127.0.0.1:8083
+    rag-url: http://127.0.0.1:8084

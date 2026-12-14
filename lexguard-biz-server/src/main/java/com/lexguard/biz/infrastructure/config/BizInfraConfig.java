@@ -1,0 +1,118 @@
+package com.lexguard.biz.infrastructure.config;
+
+import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.json.jackson.JacksonJsonpMapper;
+import co.elastic.clients.transport.rest_client.RestClientTransport;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lexguard.common.security.JwtTokenProvider;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.http.HttpHost;
+import org.elasticsearch.client.RestClient;
+import org.neo4j.driver.AuthTokens;
+import org.neo4j.driver.Driver;
+import org.neo4j.driver.GraphDatabase;
+import org.neo4j.driver.Session;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.lang.NonNull;
+import org.springframework.web.servlet.config.annotation.CorsRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+
+import java.net.URI;
+import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+@Slf4j
+@Configuration
+public class BizInfraConfig {
+
+    @Value("${lexguard.es.uri:http://127.0.0.1:9200}")
+    private String esUri;
+
+    @Value("${lexguard.neo4j.uri:bolt://127.0.0.1:7687}")
+    private String neo4jUri;
+
+    @Value("${lexguard.neo4j.username:neo4j}")
+    private String neo4jUsername;
+
+    @Value("${lexguard.neo4j.password:lexguard1234}")
+    private String neo4jPassword;
+
+    @Value("${lexguard.jwt.secret}")
+    private String jwtSecret;
+
+    @Value("${lexguard.cors.allowed-origins:http://127.0.0.1:8081,http://localhost:8081}")
+    private String allowedOrigins;
+
+    @Bean
+    public JwtTokenProvider jwtTokenProvider() {
+        return new JwtTokenProvider(jwtSecret, 86400L);
+    }
+
+    @Bean(destroyMethod = "close")
+    public RestClient bizEsRestClient() {
+        URI uri = URI.create(esUri);
+        int port = uri.getPort() > 0 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 9200);
+        return RestClient.builder(new HttpHost(uri.getHost(), port, uri.getScheme())).build();
+    }
+
+    @Bean
+    public ElasticsearchClient bizElasticsearchClient(RestClient bizEsRestClient, ObjectMapper objectMapper) {
+        return new ElasticsearchClient(new RestClientTransport(bizEsRestClient, new JacksonJsonpMapper(objectMapper)));
+    }
+
+    @Bean(destroyMethod = "close")
+    public Driver neo4jDriver() {
+        Driver driver = GraphDatabase.driver(neo4jUri, AuthTokens.basic(neo4jUsername, neo4jPassword));
+        initNeo4jSchema(driver);
+        return driver;
+    }
+
+    private void initNeo4jSchema(Driver driver) {
+        try (Session session = driver.session()) {
+            session.run("CREATE CONSTRAINT entity_key_unique IF NOT EXISTS FOR (e:Entity) REQUIRE e.entity_key IS UNIQUE").consume();
+            session.run("CREATE INDEX entity_name_idx IF NOT EXISTS FOR (e:Entity) ON (e.name)").consume();
+            session.run("CREATE INDEX rel_case_id_idx IF NOT EXISTS FOR ()-[r:REL]-() ON (r.case_id)").consume();
+            log.info("BizServer Neo4j constraints and indexes verified.");
+        } catch (Exception e) {
+            log.warn("Failed to initialize Neo4j constraints: {}", e.getMessage());
+        }
+    }
+
+    @Bean(name = "graphExecutor", destroyMethod = "shutdown")
+    public ExecutorService graphExecutor() {
+        return new ThreadPoolExecutor(
+                2, 6, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(64),
+                r -> {
+                    Thread t = new Thread(r, "lg-biz-graph-" + System.nanoTime());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy()
+        );
+    }
+
+    @Bean
+    public WebMvcConfigurer bizCorsConfigurer() {
+        String[] origins = Arrays.stream(allowedOrigins.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toArray(String[]::new);
+        return new WebMvcConfigurer() {
+            @Override
+            public void addCorsMappings(@NonNull CorsRegistry registry) {
+                registry.addMapping("/api/**")
+                        .allowedOrigins(origins)
+                        .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
+                        .allowedHeaders("*")
+                        .allowCredentials(true)
+                        .maxAge(3600);
+            }
+        };
+    }
+}

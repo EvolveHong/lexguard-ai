@@ -20,9 +20,10 @@
 
     <modules>
         <module>lexguard-common</module>
-        <module>lexguard-rag-core</module>
+        <module>lexguard-biz-server</module>
+        <module>lexguard-rag-server</module>
         <module>lexguard-mcp-server</module>
-        <module>lexguard-server</module>
+        <module>lexguard-ai-server</module>
     </modules>
 
     <properties>
@@ -74,11 +75,6 @@
             <dependency>
                 <groupId>com.lexguard</groupId>
                 <artifactId>lexguard-common</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.lexguard</groupId>
-                <artifactId>lexguard-rag-core</artifactId>
                 <version>${project.version}</version>
             </dependency>
 

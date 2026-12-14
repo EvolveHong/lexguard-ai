@@ -3,7 +3,7 @@ $pidFile = Join-Path $root ".lexguard-pids.json"
 
 if (Test-Path $pidFile) {
     $pids = Get-Content -Raw $pidFile | ConvertFrom-Json
-    foreach ($id in @($pids.serverPid, $pids.mcpPid)) {
+    foreach ($id in @($pids.aiPid, $pids.mcpPid, $pids.ragPid, $pids.bizPid, $pids.serverPid)) {
         if ($id) {
             $proc = Get-Process -Id $id -ErrorAction SilentlyContinue
             if ($proc) {

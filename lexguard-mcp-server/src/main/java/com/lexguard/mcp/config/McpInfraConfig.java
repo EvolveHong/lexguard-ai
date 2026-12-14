@@ -2,30 +2,38 @@ package com.lexguard.mcp.config;
 
 import com.lexguard.common.security.JwtTokenProvider;
 import com.lexguard.mcp.tool.PoliceMcpTools;
-import org.neo4j.driver.AuthTokens;
-import org.neo4j.driver.Driver;
-import org.neo4j.driver.GraphDatabase;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.ai.tool.method.MethodToolCallbackProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.web.client.RestClient;
+
+import java.time.Duration;
 
 @Configuration
 public class McpInfraConfig {
 
     @Bean
-    public JwtTokenProvider jwtTokenProvider(
-            @Value("${lexguard.jwt.secret}") String secret) {
+    public JwtTokenProvider jwtTokenProvider(@Value("${lexguard.jwt.secret}") String secret) {
         return new JwtTokenProvider(secret, 86400L);
     }
 
-    @Bean(destroyMethod = "close")
-    public Driver neo4jDriver(
-            @Value("${lexguard.neo4j.uri:bolt://127.0.0.1:7687}") String uri,
-            @Value("${lexguard.neo4j.username:neo4j}") String username,
-            @Value("${lexguard.neo4j.password:lexguard1234}") String password) {
-        return GraphDatabase.driver(uri, AuthTokens.basic(username, password));
+    @Bean(name = "bizRestClient")
+    public RestClient bizRestClient(@Value("${lexguard.downstream.biz-url:http://127.0.0.1:8083}") String bizUrl) {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(Duration.ofSeconds(3));
+        factory.setReadTimeout(Duration.ofSeconds(12));
+        return RestClient.builder().baseUrl(bizUrl).requestFactory(factory).build();
+    }
+
+    @Bean(name = "ragRestClient")
+    public RestClient ragRestClient(@Value("${lexguard.downstream.rag-url:http://127.0.0.1:8084}") String ragUrl) {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(Duration.ofSeconds(3));
+        factory.setReadTimeout(Duration.ofSeconds(20));
+        return RestClient.builder().baseUrl(ragUrl).requestFactory(factory).build();
     }
 
     @Bean

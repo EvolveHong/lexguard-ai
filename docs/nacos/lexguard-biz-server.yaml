@@ -1,0 +1,12 @@
+# Nacos 公安基础业务中台配置（Data ID: lexguard-biz-server.yaml | Group: LEXGUARD_GROUP）
+
+lexguard:
+  es:
+    uri: http://127.0.0.1:9200
+    auto-init: true
+  neo4j:
+    uri: bolt://127.0.0.1:7687
+    username: neo4j
+    password: ${NEO4J_PASS:lexguard1234}
+  cors:
+    allowed-origins: http://127.0.0.1:8081,http://localhost:8081

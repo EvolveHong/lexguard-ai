@@ -1,0 +1,14 @@
+# Nacos 法律知识库与检索微服务配置（Data ID: lexguard-rag-server.yaml | Group: LEXGUARD_GROUP）
+# 全平台唯一独占 Embedding / Rerank / Query Rewrite 模型路由
+
+lexguard:
+  es:
+    uri: http://127.0.0.1:9200
+    auto-init: true
+  llm:
+    light-model: qwen-flash
+    embedding-model: text-embedding-v4
+    embedding-dimensions: 1024
+    rerank-model: qwen3-rerank
+  cors:
+    allowed-origins: http://127.0.0.1:8081,http://localhost:8081

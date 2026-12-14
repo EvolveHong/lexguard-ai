@@ -1,0 +1,45 @@
+server:
+  port: 8083
+
+spring:
+  application:
+    name: lexguard-biz-server
+  cloud:
+    nacos:
+      config:
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+        namespace: ${NACOS_NAMESPACE:lexguard}
+        group: LEXGUARD_GROUP
+        file-extension: yaml
+  config:
+    import:
+      - optional:file:.env[.properties]
+      - optional:file:../.env[.properties]
+      - optional:nacos:lexguard-common.yaml?group=LEXGUARD_GROUP&refreshEnabled=true
+      - optional:nacos:lexguard-biz-server.yaml?group=LEXGUARD_GROUP&refreshEnabled=true
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DB:lexguard_ai}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASS:}
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+
+lexguard:
+  jwt:
+    secret: ${LEXGUARD_JWT_SECRET:LexGuard-AI-2026-Dev-Jwt-Secret-Key-At-Least-32-Bytes!!}
+  es:
+    uri: ${ES_URI:http://127.0.0.1:9200}
+    auto-init: true
+  neo4j:
+    uri: ${NEO4J_URI:bolt://127.0.0.1:7687}
+    username: ${NEO4J_USER:neo4j}
+    password: ${NEO4J_PASS:lexguard1234}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://127.0.0.1:8081,http://localhost:8081}
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true

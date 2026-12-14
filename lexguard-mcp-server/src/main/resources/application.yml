@@ -16,42 +16,21 @@ spring:
       - optional:file:.env[.properties]
       - optional:file:../.env[.properties]
       - optional:nacos:lexguard-common.yaml?group=LEXGUARD_GROUP&refreshEnabled=true
-  datasource:
-    driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DB:lexguard_ai}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-    username: ${MYSQL_USER:root}
-    password: ${MYSQL_PASS:}
+      - optional:nacos:lexguard-mcp-server.yaml?group=LEXGUARD_GROUP&refreshEnabled=true
   ai:
-    openai:
-      api-key: ${DASHSCOPE_API_KEY:placeholder}
-      base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
-      chat:
-        completions-path: /chat/completions
-        options:
-          model: ${lexguard.llm.light-model:qwen-flash}
-      embedding:
-        embeddings-path: /embeddings
-        options:
-          model: ${lexguard.llm.embedding-model:text-embedding-v4}
-          dimensions: ${lexguard.llm.embedding-dimensions:1024}
     mcp:
       server:
         name: lexguard-police-mcp
-        version: 1.0.0
+        version: 2.0.0
         protocol: STREAMABLE
         type: SYNC
         streamable-http:
           mcp-endpoint: /mcp
 
-# 公共 ES/Neo4j/模型路由配置统一托管于 Nacos（lexguard-common.yaml），此处仅映射环境变量密钥
+# 纯薄层 MCP 协议网关：0 数据库、0 ES、0 Neo4j、0 Redis、0 AI 大模型依赖
 lexguard:
   jwt:
     secret: ${LEXGUARD_JWT_SECRET:LexGuard-AI-2026-Dev-Jwt-Secret-Key-At-Least-32-Bytes!!}
-  llm:
-    base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
-    api-base: ${DASHSCOPE_API_BASE:https://dashscope.aliyuncs.com/api/v1}
-    api-key: ${DASHSCOPE_API_KEY:}
-
-mybatis-plus:
-  configuration:
-    map-underscore-to-camel-case: true
+  downstream:
+    biz-url: ${BIZ_SERVER_URL:http://127.0.0.1:8083}
+    rag-url: ${RAG_SERVER_URL:http://127.0.0.1:8084}
