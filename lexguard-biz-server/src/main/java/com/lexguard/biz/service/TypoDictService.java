@@ -64,6 +64,7 @@ public class TypoDictService {
         try {
             String newVer = String.valueOf(System.currentTimeMillis());
             redissonClient.getBucket(LexGuardConstants.REDIS_DICT_TYPO_VERSION, StringCodec.INSTANCE).set(newVer);
+            redissonClient.getTopic(LexGuardConstants.REDIS_DICT_TYPO_VERSION, StringCodec.INSTANCE).publish(newVer);
         } catch (Exception e) {
             log.warn("Failed to bump Redis AC dict version: {}", e.getMessage());
         }

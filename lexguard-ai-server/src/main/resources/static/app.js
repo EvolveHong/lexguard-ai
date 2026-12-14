@@ -671,8 +671,12 @@ createApp({
     }
 
     onMounted(async () => {
-      await switchRole();
-      await Promise.all([loadInquests(), loadLawDocs()]);
+      try {
+        await switchRole();
+      } catch (e) {
+        console.warn('初始化登录(8083)失败，请确认 biz-server 已启动:', e.message);
+      }
+      await Promise.allSettled([loadInquests(), loadLawDocs()]);
     });
 
     return {

@@ -81,6 +81,21 @@ public class AcTypoEngine {
         } catch (Exception e) {
             log.warn("Initial AC dict fetch from biz-server deferred (biz-server may still be starting): {}", e.getMessage());
         }
+        try {
+            redissonClient.getTopic(LexGuardConstants.REDIS_DICT_TYPO_VERSION, StringCodec.INSTANCE)
+                    .addListener(String.class, (channel, newVer) -> {
+                        if (newVer != null && !newVer.equals(loadedVersion)) {
+                            try {
+                                reloadFromBiz();
+                                loadedVersion = newVer;
+                            } catch (Exception ex) {
+                                log.warn("Real-time AC dict reload failed: {}", ex.getMessage());
+                            }
+                        }
+                    });
+        } catch (Exception e) {
+            log.warn("Failed to subscribe AC dict reload topic (30s polling fallback remains active): {}", e.getMessage());
+        }
     }
 
     @Scheduled(fixedDelay = 30_000L)

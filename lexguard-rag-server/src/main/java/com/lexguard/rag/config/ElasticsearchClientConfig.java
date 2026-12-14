@@ -4,7 +4,6 @@ import co.elastic.clients.elasticsearch.ElasticsearchClient;
 import co.elastic.clients.json.jackson.JacksonJsonpMapper;
 import co.elastic.clients.transport.rest_client.RestClientTransport;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.apache.http.HttpHost;
 import org.elasticsearch.client.RestClient;
 import org.springframework.beans.factory.annotation.Value;
@@ -27,12 +26,10 @@ public class ElasticsearchClientConfig {
     }
 
     @Bean
-    public ElasticsearchClient elasticsearchClient(RestClient lexGuardEsRestClient) {
-        ObjectMapper mapper = new ObjectMapper();
-        mapper.registerModule(new JavaTimeModule());
+    public ElasticsearchClient elasticsearchClient(RestClient lexGuardEsRestClient, ObjectMapper objectMapper) {
         RestClientTransport transport = new RestClientTransport(
                 lexGuardEsRestClient,
-                new JacksonJsonpMapper(mapper)
+                new JacksonJsonpMapper(objectMapper)
         );
         return new ElasticsearchClient(transport);
     }
