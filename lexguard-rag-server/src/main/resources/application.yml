@@ -45,7 +45,6 @@ lexguard:
     uri: ${ES_URI:http://127.0.0.1:9200}
     auto-init: true
   llm:
-    base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
     api-base: ${DASHSCOPE_API_BASE:https://dashscope.aliyuncs.com/api/v1}
     api-key: ${DASHSCOPE_API_KEY:}
     light-model: qwen-flash

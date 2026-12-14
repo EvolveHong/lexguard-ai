@@ -21,8 +21,8 @@ import java.util.concurrent.Executor;
 /**
  * 全平台共享的 Nacos Prompt 热更新管理器（位于 lexguard-common，按需条件装配）：
  * - 启动时先加载 classpath:default-prompts.yaml 作为 Nacos 离线兜底；
- * - 接入框架托管的 NacosConfigManager，在 8081 与 8082 共同监听 lexguard-prompts.yaml，
- *   经 YAML 合法性校验后原子替换内存快照，不重启服务即可全集群热更新全部 9 套 Prompt。
+ * - 接入框架托管的 NacosConfigManager，在 8081 (ai-server) 与 8084 (rag-server) 共同监听 lexguard-prompts.yaml，
+ *   经 YAML 合法性校验后原子替换内存快照，不重启服务即可全集群热更新全部 10 套 Prompt。
  */
 @Slf4j
 @Service

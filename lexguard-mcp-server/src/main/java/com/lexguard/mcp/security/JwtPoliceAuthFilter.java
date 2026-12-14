@@ -21,7 +21,7 @@ import java.io.IOException;
 /**
  * MCP Server 跨服务 JWT 验签过滤器：
  * 1) 校验请求头中的 Authorization: Bearer <jwt>，非法/过期立即 401 拒绝；
- * 2) 解析出的权威 PolicePrincipal 写入 PoliceContextHolder，供 4 个 @Tool 下推 ABAC 过滤；
+ * 2) 解析出的权威 PolicePrincipal 与原始 JWT 写入 PoliceContextHolder，供 4 个薄 @Tool 验权并原样透传给 biz-server (8083) 执行统一 ABAC 过滤；
  * 3) 允许不带 Token 的协议探测请求（如 MCP initialize / tools/list），但任何涉密工具调用无主体验签必拒绝；
  * 4) finally 强制 clear() 杜绝 Tomcat 线程池复用导致的跨民警串号。
  */

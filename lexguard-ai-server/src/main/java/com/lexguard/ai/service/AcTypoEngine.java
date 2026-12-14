@@ -16,6 +16,7 @@ import org.ahocorasick.trie.Emit;
 import org.ahocorasick.trie.Trie;
 import org.redisson.api.RBucket;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -85,7 +86,7 @@ public class AcTypoEngine {
     @Scheduled(fixedDelay = 30_000L)
     public void pollClusterVersion() {
         try {
-            RBucket<String> bucket = redissonClient.getBucket(LexGuardConstants.REDIS_DICT_TYPO_VERSION);
+            RBucket<String> bucket = redissonClient.getBucket(LexGuardConstants.REDIS_DICT_TYPO_VERSION, StringCodec.INSTANCE);
             String remoteVer = bucket.get();
             if (snapshot.ruleMap().isEmpty() || (remoteVer != null && !remoteVer.equals(loadedVersion))) {
                 reloadFromBiz();

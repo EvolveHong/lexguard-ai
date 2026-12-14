@@ -29,7 +29,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 法律垂直混合检索与精排服务（8081 流水线与 8082 MCP 共用）：
+ * 法律垂直混合检索与精排服务（lexguard-rag-server 8084 独占执行）：
  * 1) qwen-flash Query Rewrite（消除多轮指代 + 口语转法言法语）；
  * 2) ES lg_law_child 双路召回（IK BM25 Top-30 + 1024维 kNN Top-30），均强制三重过期 Filter；
  * 3) 单路按 parent_id 取最高名次去重 + 应用层 RRF（K=60）融合取 Top-20 回表 mget 完整父块；

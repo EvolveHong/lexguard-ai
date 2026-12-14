@@ -7,7 +7,6 @@ import com.lexguard.rag.config.LexGuardLlmProperties;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.openai.OpenAiChatOptions;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -32,17 +31,16 @@ public class BailianQueryRewriteClient {
             "第[一二三四五六七八九十百千零〇0-9]+条(?:之[一二三四五六七八九十0-9]+)?"
     );
 
-    private final ObjectProvider<ChatClient.Builder> chatClientBuilderProvider;
-    private final ObjectProvider<PromptTemplateProvider> promptProvider;
+    private final ChatClient chatClient;
+    private final PromptTemplateProvider promptProvider;
     private final LexGuardLlmProperties props;
     private final ObjectMapper objectMapper;
-    private volatile ChatClient chatClient;
 
-    public BailianQueryRewriteClient(ObjectProvider<ChatClient.Builder> chatClientBuilderProvider,
-                                     ObjectProvider<PromptTemplateProvider> promptProvider,
+    public BailianQueryRewriteClient(ChatClient.Builder chatClientBuilder,
+                                     PromptTemplateProvider promptProvider,
                                      LexGuardLlmProperties props,
                                      ObjectMapper objectMapper) {
-        this.chatClientBuilderProvider = chatClientBuilderProvider;
+        this.chatClient = chatClientBuilder.build();
         this.promptProvider = promptProvider;
         this.props = props;
         this.objectMapper = objectMapper;
@@ -59,27 +57,15 @@ public class BailianQueryRewriteClient {
             return new RewriteResult(rawQuery, List.of());
         }
 
-        PromptTemplateProvider provider = promptProvider.getIfAvailable();
-        if (provider == null) {
-            log.warn("PromptTemplateProvider unavailable, skipping query rewrite.");
-            return new RewriteResult(rawQuery, List.of());
-        }
-
         String historyText = (recentTurns == null || recentTurns.isEmpty())
                 ? "无"
                 : String.join("\n", recentTurns);
-        String prompt = provider.render(PROMPT_KEY, Map.of(
+        String prompt = promptProvider.render(PROMPT_KEY, Map.of(
                 "recentTurns", historyText,
                 "rawQuery", rawQuery
         ));
         if (prompt == null || prompt.isBlank()) {
             log.warn("Prompt template '{}' is empty, falling back to rawQuery.", PROMPT_KEY);
-            return new RewriteResult(rawQuery, List.of());
-        }
-
-        ChatClient client = getOrCreateChatClient();
-        if (client == null) {
-            log.warn("Spring AI ChatClient.Builder unavailable, skipping query rewrite.");
             return new RewriteResult(rawQuery, List.of());
         }
 
@@ -91,7 +77,7 @@ public class BailianQueryRewriteClient {
                 .build();
 
         CompletableFuture<String> future = CompletableFuture.supplyAsync(() ->
-                client.prompt()
+                chatClient.prompt()
                         .options(options)
                         .user(prompt)
                         .call()
@@ -111,7 +97,6 @@ public class BailianQueryRewriteClient {
                     if (kw.isEmpty()) {
                         continue;
                     }
-                    // 防御性代码兜底：若用户未提条号，直接剔除模型偷塞的具体条号词
                     if (!userMentionedArticle && ARTICLE_NO_PATTERN.matcher(kw).find()) {
                         continue;
                     }
@@ -123,22 +108,6 @@ public class BailianQueryRewriteClient {
             future.cancel(true);
             log.warn("Query rewrite fallback to rawQuery due to: {}", e.getMessage());
             return new RewriteResult(rawQuery, List.of());
-        }
-    }
-
-    private ChatClient getOrCreateChatClient() {
-        ChatClient cached = this.chatClient;
-        if (cached != null) {
-            return cached;
-        }
-        synchronized (this) {
-            if (this.chatClient == null) {
-                ChatClient.Builder builder = chatClientBuilderProvider.getIfAvailable();
-                if (builder != null) {
-                    this.chatClient = builder.build();
-                }
-            }
-            return this.chatClient;
         }
     }
 

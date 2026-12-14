@@ -8,6 +8,7 @@ import com.lexguard.common.model.LexGuardConstants;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -62,7 +63,7 @@ public class TypoDictService {
     private void bumpRedisDictVersion() {
         try {
             String newVer = String.valueOf(System.currentTimeMillis());
-            redissonClient.getBucket(LexGuardConstants.REDIS_DICT_TYPO_VERSION).set(newVer);
+            redissonClient.getBucket(LexGuardConstants.REDIS_DICT_TYPO_VERSION, StringCodec.INSTANCE).set(newVer);
         } catch (Exception e) {
             log.warn("Failed to bump Redis AC dict version: {}", e.getMessage());
         }
