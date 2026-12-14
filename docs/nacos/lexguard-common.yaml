@@ -16,3 +16,6 @@ lexguard:
     embedding-model: text-embedding-v4
     embedding-dimensions: 1024
     rerank-model: qwen3-rerank
+  nacos:
+    prompt-data-id: lexguard-prompts.yaml
+    group: LEXGUARD_GROUP

@@ -8,6 +8,7 @@ import com.lexguard.common.api.BizException;
 import com.lexguard.common.entity.CaseInfoEntity;
 import com.lexguard.common.entity.InquestInfoEntity;
 import com.lexguard.common.entity.PersonInfoEntity;
+import com.lexguard.common.prompt.PromptTemplateProvider;
 import com.lexguard.common.security.JwtTokenProvider;
 import com.lexguard.common.security.PoliceContextHolder;
 import com.lexguard.common.security.PolicePrincipal;
@@ -16,7 +17,6 @@ import com.lexguard.server.mapper.CaseInfoMapper;
 import com.lexguard.server.mapper.InquestInfoMapper;
 import com.lexguard.server.mapper.PersonInfoMapper;
 import com.lexguard.server.service.GpuQuotaDebounceService;
-import com.lexguard.server.service.NacosPromptManager;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -44,7 +44,7 @@ public class AuthAndInquestController {
     private final CaseInfoMapper caseMapper;
     private final PersonInfoMapper personMapper;
     private final GpuQuotaDebounceService quotaDebounceService;
-    private final NacosPromptManager promptManager;
+    private final PromptTemplateProvider promptManager;
     private final ObjectMapper objectMapper;
 
     @Data

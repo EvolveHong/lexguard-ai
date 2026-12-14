@@ -1,10 +1,8 @@
 # Nacos 主服务动态治理配置（Data ID: lexguard-server.yaml | Group: LEXGUARD_GROUP）
 # 修改配额后通过 Spring Cloud EnvironmentChangeEvent 自动触发 Redisson 信号量集群幂等热扩缩
+# 注：Prompt 索引配置 lexguard.nacos.* 已统一归口至 lexguard-common.yaml 由 8081 与 8082 共同加载
 
 lexguard:
-  nacos:
-    prompt-data-id: lexguard-prompts.yaml
-    group: LEXGUARD_GROUP
   quota:
     global: 15
     manual: 5

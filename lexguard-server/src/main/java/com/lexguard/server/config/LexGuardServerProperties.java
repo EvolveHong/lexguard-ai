@@ -11,7 +11,6 @@ public class LexGuardServerProperties {
 
     private JwtProps jwt = new JwtProps();
     private Neo4jProps neo4j = new Neo4jProps();
-    private NacosProps nacos = new NacosProps();
     private QuotaProps quota = new QuotaProps();
 
     @Data
@@ -24,12 +23,6 @@ public class LexGuardServerProperties {
         private String uri = "bolt://127.0.0.1:7687";
         private String username = "neo4j";
         private String password = "lexguard1234";
-    }
-
-    @Data
-    public static class NacosProps {
-        private String promptDataId = "lexguard-prompts.yaml";
-        private String group = "LEXGUARD_GROUP";
     }
 
     @Data

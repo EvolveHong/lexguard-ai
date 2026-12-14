@@ -1,7 +1,6 @@
 # Secrets & local env (NEVER commit!)
 .env
 .env.local
-.env.example
 application-local.yml
 
 # Maven / Java

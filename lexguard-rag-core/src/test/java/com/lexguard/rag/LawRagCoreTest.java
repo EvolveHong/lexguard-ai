@@ -61,7 +61,7 @@ class LawRagCoreTest {
         // 连续性审计必须精准告警缺失“第71条”
         assertThat(report.getMissingArticleNos()).containsExactly("第71条");
 
-        // 长条第七十二条（>350字）必须拆出子块，且（一）项自动注入冒号引导句 + 《法名》章节前缀
+        // 多列举长条第七十二条（>220字含列举项）必须拆出子块，且（一）项自动注入冒号引导句 + 《法名》章节前缀
         boolean foundInjectedEnum = report.getChildren().stream()
                 .anyMatch(c -> c.getText().contains("《治安管理处罚法》第三章 违反治安管理的行为和处罚 第七十二条")
                         && c.getText().contains("有下列情形之一的")

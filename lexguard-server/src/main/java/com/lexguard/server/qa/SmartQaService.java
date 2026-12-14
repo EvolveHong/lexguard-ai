@@ -1,6 +1,7 @@
 package com.lexguard.server.qa;
 
 import com.lexguard.common.model.LexGuardConstants;
+import com.lexguard.common.prompt.PromptTemplateProvider;
 import com.lexguard.common.security.PoliceContextHolder;
 import com.lexguard.common.security.PolicePrincipal;
 import com.lexguard.rag.config.LexGuardLlmProperties;
@@ -55,6 +56,7 @@ public class SmartQaService {
     private final ChatClient.Builder chatClientBuilder;
     private final ObjectProvider<ToolCallbackProvider> mcpToolProvider;
     private final BudgetAndDisclaimerAdvisor budgetAndDisclaimerAdvisor;
+    private final PromptTemplateProvider promptProvider;
     private final LexGuardLlmProperties llmProps;
     private final GpuQuotaDebounceService quotaDebounceService;
     private final NoteProjectionAndResultStore resultStore;
@@ -64,6 +66,7 @@ public class SmartQaService {
     public SmartQaService(ChatClient.Builder chatClientBuilder,
                           ObjectProvider<ToolCallbackProvider> mcpToolProvider,
                           BudgetAndDisclaimerAdvisor budgetAndDisclaimerAdvisor,
+                          PromptTemplateProvider promptProvider,
                           LexGuardLlmProperties llmProps,
                           GpuQuotaDebounceService quotaDebounceService,
                           NoteProjectionAndResultStore resultStore,
@@ -72,6 +75,7 @@ public class SmartQaService {
         this.chatClientBuilder = chatClientBuilder;
         this.mcpToolProvider = mcpToolProvider;
         this.budgetAndDisclaimerAdvisor = budgetAndDisclaimerAdvisor;
+        this.promptProvider = promptProvider;
         this.llmProps = llmProps;
         this.quotaDebounceService = quotaDebounceService;
         this.resultStore = resultStore;
@@ -230,31 +234,33 @@ public class SmartQaService {
     }
 
     private String buildQaSystemPrompt(QaStreamRequest req, PolicePrincipal principal) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("你是 LexGuard AI 公安法制智能办案助手。回答须严谨、客观、依法依规，严禁编造案情或法条。\n");
-        sb.append("你可以按需调用 MCP 工具检索本案笔录原文(searchCaseNotes)、人员关系图谱(queryPersonGraph)、现行权威法条(searchActiveLaws)以及办案区入出区状态(queryPersonZoneStatus)。\n");
-        if (principal != null) {
-            sb.append("当前登录民警：").append(principal.userName()).append("（").append(principal.orgName()).append("）。\n");
-        }
+        String userInfo = principal == null
+                ? ""
+                : "当前登录民警：" + principal.userName() + "（" + principal.orgName() + "）。";
+
+        StringBuilder caseCtx = new StringBuilder();
         if (req.getCaseId() != null && !req.getCaseId().isBlank()) {
-            sb.append("当前焦点案件ID：").append(req.getCaseId()).append("\n");
+            caseCtx.append("当前焦点案件ID：").append(req.getCaseId()).append("\n");
             List<AnalysisModels.FactCard> cards = resultStore.loadCaseFactCards(req.getCaseId());
             if (!cards.isEmpty()) {
-                sb.append("[当前案件已抽取事实卡摘要]\n");
+                caseCtx.append("[当前案件已抽取事实卡摘要]\n");
                 for (AnalysisModels.FactCard fc : cards) {
                     if (req.getDocumentId() != null && !req.getDocumentId().isBlank() && !req.getDocumentId().equals(fc.getDocumentId())) {
                         continue;
                     }
-                    sb.append("- 文书 ").append(fc.getDocumentId()).append("（").append(fc.getPersonName()).append("/")
+                    caseCtx.append("- 文书 ").append(fc.getDocumentId()).append("（").append(fc.getPersonName()).append("/")
                             .append(fc.getPersonRole()).append("）：");
                     if (fc.getFacts() != null) {
-                        fc.getFacts().forEach(f -> sb.append(f.getDim()).append("=").append(f.getValue()).append("；"));
+                        fc.getFacts().forEach(f -> caseCtx.append(f.getDim()).append("=").append(f.getValue()).append("；"));
                     }
-                    sb.append("\n");
+                    caseCtx.append("\n");
                 }
             }
         }
-        return sb.toString();
+        return promptProvider.render("QA_SYSTEM_PROMPT", Map.of(
+                "userInfo", userInfo,
+                "caseContext", caseCtx.toString().trim()
+        )).trim();
     }
 
     private List<Message> getSessionHistory(String sessionId) {

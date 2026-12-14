@@ -12,6 +12,7 @@ import com.lexguard.common.entity.PersonInfoEntity;
 import com.lexguard.common.entity.PrintAuditEntity;
 import com.lexguard.common.model.InquestContext;
 import com.lexguard.common.model.NoteQaVo;
+import com.lexguard.common.prompt.PromptTemplateProvider;
 import com.lexguard.common.security.PoliceContextHolder;
 import com.lexguard.common.security.PolicePrincipal;
 import com.lexguard.common.util.NoteHtmlParser;
@@ -63,7 +64,7 @@ public class FourLayerOrchestrator {
     private final PrintAuditMapper printAuditMapper;
 
     private final AcTypoEngine acTypoEngine;
-    private final NacosPromptManager promptManager;
+    private final PromptTemplateProvider promptManager;
     private final BailianPipelineLlmClient llmClient;
     private final LexGuardLlmProperties llmProps;
     private final LawHybridSearchService lawSearchService;
@@ -84,7 +85,7 @@ public class FourLayerOrchestrator {
                                  ElementDictMapper elementDictMapper,
                                  PrintAuditMapper printAuditMapper,
                                  AcTypoEngine acTypoEngine,
-                                 NacosPromptManager promptManager,
+                                 PromptTemplateProvider promptManager,
                                  BailianPipelineLlmClient llmClient,
                                  LexGuardLlmProperties llmProps,
                                  LawHybridSearchService lawSearchService,

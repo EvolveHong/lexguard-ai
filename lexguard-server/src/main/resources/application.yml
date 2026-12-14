@@ -6,6 +6,10 @@ spring:
     name: lexguard-server
   main:
     web-application-type: servlet
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 25MB
   cloud:
     nacos:
       config:
