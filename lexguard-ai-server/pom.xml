@@ -12,7 +12,7 @@
 
     <artifactId>lexguard-ai-server</artifactId>
     <name>LexGuard AI Server</name>
-    <description>AI Orchestration Platform (Chat LLM only, 0 Embedding/Rerank/Neo4j/BizDB): Workflow Engine (4-layer DAG, AC automaton, Eval) + Agent Engine (100% MCP Smart QA) + Vue 3 Console</description>
+    <description>AI Orchestration Platform (Chat LLM only, 0 Embedding/Rerank/Neo4j/BizDB): Workflow Engine (4-layer DAG, AC automaton, Eval) + Agent Engine (100% MCP Smart QA)</description>
 
     <dependencies>
         <dependency>

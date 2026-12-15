@@ -14,6 +14,7 @@ public class AiServerProperties {
     private LlmProps llm = new LlmProps();
     private QuotaProps quota = new QuotaProps();
     private DownstreamProps downstream = new DownstreamProps();
+    private CorsProps cors = new CorsProps();
 
     @Data
     public static class JwtProps {
@@ -48,5 +49,10 @@ public class AiServerProperties {
     public static class DownstreamProps {
         private String bizUrl = "http://127.0.0.1:8083";
         private String ragUrl = "http://127.0.0.1:8084";
+    }
+
+    @Data
+    public static class CorsProps {
+        private String allowedOrigins = "http://127.0.0.1:5173,http://localhost:5173";
     }
 }

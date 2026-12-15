@@ -9,9 +9,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.http.HttpHost;
 import org.elasticsearch.client.RestClient;
 import org.neo4j.driver.AuthTokens;
+import org.neo4j.driver.Config;
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.GraphDatabase;
 import org.neo4j.driver.Session;
+import org.redisson.spring.starter.RedissonAutoConfigurationCustomizer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -47,8 +49,16 @@ public class BizInfraConfig {
     @Value("${lexguard.jwt.secret}")
     private String jwtSecret;
 
-    @Value("${lexguard.cors.allowed-origins:http://127.0.0.1:8081,http://localhost:8081}")
+    @Value("${lexguard.cors.allowed-origins:http://127.0.0.1:5173,http://localhost:5173}")
     private String allowedOrigins;
+
+    @Bean
+    public RedissonAutoConfigurationCustomizer bizRedissonLowMemCustomizer() {
+        return config -> {
+            config.setThreads(2);
+            config.setNettyThreads(2);
+        };
+    }
 
     @Bean
     public JwtTokenProvider jwtTokenProvider() {
@@ -69,7 +79,10 @@ public class BizInfraConfig {
 
     @Bean(destroyMethod = "close")
     public Driver neo4jDriver() {
-        Driver driver = GraphDatabase.driver(neo4jUri, AuthTokens.basic(neo4jUsername, neo4jPassword));
+        Config config = Config.builder()
+                .withMaxConnectionPoolSize(10)
+                .build();
+        Driver driver = GraphDatabase.driver(neo4jUri, AuthTokens.basic(neo4jUsername, neo4jPassword), config);
         initNeo4jSchema(driver);
         return driver;
     }
@@ -88,8 +101,8 @@ public class BizInfraConfig {
     @Bean(name = "graphExecutor", destroyMethod = "shutdown")
     public ExecutorService graphExecutor() {
         return new ThreadPoolExecutor(
-                2, 6, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(64),
+                2, 4, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(32),
                 r -> {
                     Thread t = new Thread(r, "lg-biz-graph-" + System.nanoTime());
                     t.setDaemon(true);

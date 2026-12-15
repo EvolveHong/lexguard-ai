@@ -15,7 +15,7 @@ import java.util.List;
 @Configuration
 public class RagWebConfig {
 
-    @Value("${lexguard.cors.allowed-origins:http://127.0.0.1:8081,http://localhost:8081}")
+    @Value("${lexguard.cors.allowed-origins:http://127.0.0.1:5173,http://localhost:5173}")
     private String allowedOrigins;
 
     @Bean

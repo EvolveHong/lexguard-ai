@@ -12,15 +12,23 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.http.HttpHost;
 import org.elasticsearch.client.RestClient;
+import org.redisson.spring.starter.RedissonAutoConfigurationCustomizer;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+import org.springframework.web.filter.CorsFilter;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.SynchronousQueue;
@@ -33,6 +41,14 @@ import java.util.concurrent.TimeUnit;
 public class AiInfraConfig {
 
     private final AiServerProperties props;
+
+    @Bean
+    public RedissonAutoConfigurationCustomizer aiRedissonLowMemCustomizer() {
+        return config -> {
+            config.setThreads(4);
+            config.setNettyThreads(4);
+        };
+    }
 
     @Bean
     public JwtTokenProvider jwtTokenProvider() {
@@ -93,7 +109,7 @@ public class AiInfraConfig {
     @Bean(name = "pipelineExecutor", destroyMethod = "shutdown")
     public ExecutorService pipelineExecutor() {
         return new ThreadPoolExecutor(
-                8, 24, 60L, TimeUnit.SECONDS,
+                4, 12, 60L, TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
                 r -> {
                     Thread t = new Thread(r, "lg-pipeline-" + System.nanoTime());
@@ -107,8 +123,8 @@ public class AiInfraConfig {
     @Bean(name = "dagWorkerExecutor", destroyMethod = "shutdown")
     public ExecutorService dagWorkerExecutor() {
         return new ThreadPoolExecutor(
-                16, 48, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(200),
+                8, 20, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(100),
                 r -> {
                     Thread t = new Thread(r, "lg-dag-worker-" + System.nanoTime());
                     t.setDaemon(true);
@@ -120,7 +136,26 @@ public class AiInfraConfig {
 
     @Bean(name = "sseScheduler", destroyMethod = "dispose")
     public Scheduler sseScheduler() {
-        return Schedulers.newBoundedElastic(16, 256, "lg-sse-io");
+        return Schedulers.newBoundedElastic(8, 64, "lg-sse-io");
+    }
+
+    @Bean
+    public FilterRegistrationBean<CorsFilter> aiCorsFilter() {
+        CorsConfiguration config = new CorsConfiguration();
+        Arrays.stream(props.getCors().getAllowedOrigins().split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .forEach(config::addAllowedOrigin);
+        config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        config.addAllowedHeader("*");
+        config.setAllowCredentials(true);
+        config.setMaxAge(3600L);
+
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/api/**", config);
+        FilterRegistrationBean<CorsFilter> bean = new FilterRegistrationBean<>(new CorsFilter(source));
+        bean.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        return bean;
     }
 
     @PostConstruct

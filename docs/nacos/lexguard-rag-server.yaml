@@ -11,4 +11,4 @@ lexguard:
     embedding-dimensions: 1024
     rerank-model: qwen3-rerank
   cors:
-    allowed-origins: http://127.0.0.1:8081,http://localhost:8081
+    allowed-origins: http://127.0.0.1:5173,http://localhost:5173

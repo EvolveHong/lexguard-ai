@@ -1,5 +1,11 @@
 server:
   port: 8082
+  tomcat:
+    threads:
+      min-spare: 4
+      max: 24
+    accept-count: 50
+    max-connections: 128
 
 spring:
   application:

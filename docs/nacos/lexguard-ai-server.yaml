@@ -11,6 +11,8 @@ lexguard:
   downstream:
     biz-url: http://127.0.0.1:8083
     rag-url: http://127.0.0.1:8084
+  cors:
+    allowed-origins: http://127.0.0.1:5173,http://localhost:5173
   quota:
     global: 15
     manual: 5

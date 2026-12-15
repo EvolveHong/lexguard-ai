@@ -1,0 +1,41 @@
+# 生产环境前后端分离部署 Nginx 参考配置（静态 dist + 统一反向代理 + SSE 禁缓冲）
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    client_max_body_size 25M;
+
+    # Vue 3 SPA 静态资源
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # 法律知识库 RAG 微服务 (:8084)
+    location ~ ^/api/(law|rag)(/|$) {
+        proxy_pass http://127.0.0.1:8084;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    # 公安基础业务中台 (:8083)
+    location ~ ^/api/(auth|inquest|dict|graph|biz)(/|$) {
+        proxy_pass http://127.0.0.1:8083;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    # AI 审讯编排与流式问答中台 (:8081) —— SSE 必须关闭 proxy_buffering
+    location /api/ {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+    }
+}
