@@ -1,5 +1,6 @@
 server:
   port: 8083
+  forward-headers-strategy: native
   tomcat:
     threads:
       min-spare: 4

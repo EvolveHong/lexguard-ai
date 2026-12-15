@@ -17,10 +17,11 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.core.env.Environment;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.cors.CorsConfiguration;
-import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.filter.CorsFilter;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
@@ -140,19 +141,27 @@ public class AiInfraConfig {
     }
 
     @Bean
-    public FilterRegistrationBean<CorsFilter> aiCorsFilter() {
-        CorsConfiguration config = new CorsConfiguration();
-        Arrays.stream(props.getCors().getAllowedOrigins().split(","))
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .forEach(config::addAllowedOrigin);
-        config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
-        config.addAllowedHeader("*");
-        config.setAllowCredentials(true);
-        config.setMaxAge(3600L);
-
-        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
-        source.registerCorsConfiguration("/api/**", config);
+    public FilterRegistrationBean<CorsFilter> aiCorsFilter(Environment environment) {
+        CorsConfigurationSource source = request -> {
+            String uri = request.getRequestURI();
+            if (uri == null || !uri.startsWith("/api/")) {
+                return null;
+            }
+            String origins = environment.getProperty(
+                    "lexguard.cors.allowed-origins",
+                    props.getCors().getAllowedOrigins()
+            );
+            CorsConfiguration config = new CorsConfiguration();
+            Arrays.stream(origins.split(","))
+                    .map(String::trim)
+                    .filter(s -> !s.isEmpty())
+                    .forEach(config::addAllowedOrigin);
+            config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+            config.addAllowedHeader("*");
+            config.setAllowCredentials(true);
+            config.setMaxAge(3600L);
+            return config;
+        };
         FilterRegistrationBean<CorsFilter> bean = new FilterRegistrationBean<>(new CorsFilter(source));
         bean.setOrder(Ordered.HIGHEST_PRECEDENCE);
         return bean;

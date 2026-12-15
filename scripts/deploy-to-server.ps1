@@ -15,7 +15,7 @@ param(
     [switch]$FrontendOnly,
     [switch]$BackendOnly,
     [switch]$ConfigOnly,
-    [string]$Modules = "biz,rag,mcp,ai",
+    [string[]]$Modules = @("biz", "rag", "mcp", "ai"),
     [switch]$SkipBuild,
     [switch]$SkipNacos
 )
@@ -35,7 +35,7 @@ $doNacos    = $ConfigOnly -or ((-not $FrontendOnly) -and (-not $SkipNacos))
 $validModules = @("biz", "rag", "mcp", "ai")
 $selectedModules = @()
 if ($doBackend) {
-    foreach ($m in ($Modules.Split(",") | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })) {
+    foreach ($m in (($Modules -join ",") -split '[,\s]+' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })) {
         if ($validModules -notcontains $m) {
             Write-Error "无效模块名 '$m'，仅支持：biz, rag, mcp, ai"
             exit 1
