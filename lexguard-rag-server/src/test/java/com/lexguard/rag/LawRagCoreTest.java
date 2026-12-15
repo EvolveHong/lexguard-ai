@@ -2,14 +2,30 @@ package com.lexguard.rag;
 
 import com.lexguard.rag.client.BailianQueryRewriteClient;
 import com.lexguard.rag.client.LawDocTypeClassifier;
+import com.lexguard.rag.client.VisualLayoutParser;
+import com.lexguard.rag.config.LexGuardLlmProperties;
 import com.lexguard.rag.model.LawCitationVerifyResult;
 import com.lexguard.rag.model.LawParentChunk;
 import com.lexguard.rag.model.LawSearchHit;
 import com.lexguard.rag.model.LawSplitReport;
+import com.lexguard.rag.service.HtmlTableFlattener;
 import com.lexguard.rag.service.LawCitationVerifier;
+import com.lexguard.rag.service.LawDocParser;
 import com.lexguard.rag.service.LawParentChildSplitter;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.apache.poi.xwpf.usermodel.XWPFTable;
 import org.junit.jupiter.api.Test;
+import org.openxmlformats.schemas.wordprocessingml.x2006.main.STMerge;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -335,5 +351,144 @@ class LawRagCoreTest {
         LawDocTypeClassifier.StructuralFingerprint sf4 = LawDocTypeClassifier.extractFingerprint(interpText);
         assertThat(LawDocTypeClassifier.heuristicFallback("最高人民法院关于办理赌博刑事案件的解释", "interp.docx", sf4, "测试").docType())
                 .isEqualTo("INTERPRETATION");
+    }
+
+    @Test
+    void htmlTableFlattenerShouldResolveRowspanColspanAndStitchCrossPageTables() {
+        String twoPageHtml = """
+                <p>一、赌博案件裁量基准表</p>
+                <table>
+                  <thead>
+                    <tr><th rowspan="2">违法行为</th><th rowspan="2">裁量阶次</th><th colspan="2">处罚标准</th></tr>
+                    <tr><th>拘留</th><th>罚款</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td rowspan="2">为赌博提供条件</td><td>情节较轻</td><td>五日以下</td><td>一千元以下</td></tr>
+                    <tr><td>情节严重</td><td>十日以上十五日以下</td><td>一千元以上五千元以下</td></tr>
+                  </tbody>
+                </table>
+                """ + "\n" + HtmlTableFlattener.PAGE_BREAK_MARKER + "\n第 2 页\n" + """
+                <table>
+                  <thead>
+                    <tr><th rowspan="2">违法行为</th><th rowspan="2">裁量阶次</th><th colspan="2">处罚标准</th></tr>
+                    <tr><th>拘留</th><th>罚款</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>利用网络组织赌博</td><td>从重处罚</td><td>十五日</td><td>五千元</td></tr>
+                  </tbody>
+                </table>
+                <p>【图表说明】办案流程图：受案登记 -> 调查取证 -> 法制审核 -> 行政处罚决定。</p>
+                """;
+
+        String flattened = HtmlTableFlattener.flattenMixedHtmlContent(twoPageHtml);
+        List<String> lines = List.of(flattened.split("\n"));
+
+        assertThat(lines).anyMatch(l -> l.contains("一、赌博案件裁量基准表"));
+        List<String> recordLines = lines.stream().filter(l -> l.startsWith("【表格记录】")).toList();
+        assertThat(recordLines).hasSize(3);
+        assertThat(recordLines.get(0))
+                .contains("违法行为：为赌博提供条件")
+                .contains("裁量阶次：情节较轻")
+                .contains("处罚标准-拘留：五日以下")
+                .contains("处罚标准-罚款：一千元以下");
+        assertThat(recordLines.get(1))
+                .contains("违法行为：为赌博提供条件")
+                .contains("裁量阶次：情节严重")
+                .contains("处罚标准-罚款：一千元以上五千元以下");
+        assertThat(recordLines.get(2))
+                .contains("违法行为：利用网络组织赌博")
+                .contains("处罚标准-拘留：十五日");
+        assertThat(lines).anyMatch(l -> l.startsWith("【图表说明】") && l.contains("法制审核"));
+    }
+
+    @Test
+    void docxParserShouldExtractParagraphsAndMergedNativeTablesInOrder() throws IOException {
+        byte[] docxBytes;
+        try (XWPFDocument doc = new XWPFDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            doc.createParagraph().createRun().setText("一、行政处罚裁量标准");
+            XWPFTable table = doc.createTable(3, 3);
+            table.getRow(0).getCell(0).setText("违法行为");
+            table.getRow(0).getCell(1).setText("情形");
+            table.getRow(0).getCell(2).setText("处罚幅度");
+
+            table.getRow(1).getCell(0).setText("参与赌博");
+            table.getRow(1).getCell(0).getCTTc().addNewTcPr().addNewVMerge().setVal(STMerge.RESTART);
+            table.getRow(1).getCell(1).setText("赌资较大");
+            table.getRow(1).getCell(2).setText("五日以下拘留或者一千元以下罚款");
+
+            table.getRow(2).getCell(0).getCTTc().addNewTcPr().addNewVMerge().setVal(STMerge.CONTINUE);
+            table.getRow(2).getCell(1).setText("情节严重");
+            table.getRow(2).getCell(2).setText("十日以上十五日以下拘留并处一千元以上五千元以下罚款");
+
+            doc.createParagraph().createRun().setText("二、附则执行说明");
+            doc.write(out);
+            docxBytes = out.toByteArray();
+        }
+
+        LawDocParser parser = new LawDocParser();
+        String parsed = parser.parseToCleanText("裁量基准.docx", new ByteArrayInputStream(docxBytes));
+        List<String> lines = List.of(parsed.split("\n"));
+
+        assertThat(lines).hasSize(4);
+        assertThat(lines.get(0)).isEqualTo("一、行政处罚裁量标准");
+        assertThat(lines.get(1)).isEqualTo("【表格记录】违法行为：参与赌博 | 情形：赌资较大 | 处罚幅度：五日以下拘留或者一千元以下罚款");
+        assertThat(lines.get(2)).isEqualTo("【表格记录】违法行为：参与赌博 | 情形：情节严重 | 处罚幅度：十日以上十五日以下拘留并处一千元以上五千元以下罚款");
+        assertThat(lines.get(3)).isEqualTo("二、附则执行说明");
+    }
+
+    @Test
+    void pdfPerPagePrecheckShouldSkipPlainTextPageAndRouteTablePageToVisualParser() throws IOException {
+        byte[] pdfBytes;
+        try (PDDocument document = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            PDPage page1 = new PDPage();
+            document.addPage(page1);
+            try (PDPageContentStream cs = new PDPageContentStream(document, page1)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(72, 700);
+                cs.showText("Article 1 Plain electronic text page without any table lines or images.");
+                cs.endText();
+            }
+
+            PDPage page2 = new PDPage();
+            document.addPage(page2);
+            try (PDPageContentStream cs = new PDPageContentStream(document, page2)) {
+                for (int i = 0; i < 4; i++) {
+                    float y = 600 - i * 30;
+                    cs.moveTo(60, y);
+                    cs.lineTo(500, y);
+                }
+                for (int j = 0; j < 4; j++) {
+                    float x = 60 + j * 140;
+                    cs.moveTo(x, 600);
+                    cs.lineTo(x, 510);
+                }
+                cs.stroke();
+            }
+            document.save(out);
+            pdfBytes = out.toByteArray();
+        }
+
+        List<String> calledHints = new ArrayList<>();
+        VisualLayoutParser stubVisual = new VisualLayoutParser() {
+            @Override
+            public String parseImage(byte[] imageBytes, String mimeType, String sceneHint) {
+                calledHints.add(sceneHint);
+                return "<table><tr><th>项目</th><th>标准</th></tr><tr><td>赌资较大</td><td>500元以上</td></tr></table>";
+            }
+
+            @Override
+            public boolean isAvailable() {
+                return true;
+            }
+        };
+
+        LawDocParser parser = new LawDocParser(stubVisual, new LexGuardLlmProperties());
+        String result = parser.parseToCleanText("guide.pdf", new ByteArrayInputStream(pdfBytes));
+
+        assertThat(calledHints).hasSize(1);
+        assertThat(calledHints.getFirst()).contains("PDF第2页").contains("表格");
+        assertThat(result).contains("Article 1 Plain electronic text page");
+        assertThat(result).contains("【表格记录】项目：赌资较大 | 标准：500元以上");
     }
 }
