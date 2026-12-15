@@ -226,6 +226,10 @@ public class LawHybridSearchService {
         return extractDedupedParentRanks(resp.hits().hits());
     }
 
+    /**
+     * 将单路子块命中结果按 parentId 折叠去重并计算连续秩次（1, 2, 3...）：
+     * 仅在首次遇到某个 parentId 时递增 rank，避免多子块长法条占用多个连续排名而挤偏后续短法条的 RRF 分数。
+     */
     private Map<String, Integer> extractDedupedParentRanks(List<Hit<LawChildChunk>> hits) {
         Map<String, Integer> rankMap = new LinkedHashMap<>();
         int rank = 1;

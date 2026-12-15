@@ -27,9 +27,13 @@ public class LexGuardLlmProperties {
      */
     private String sidecarParseUrl = "";
     /**
-     * 单文档最多触发视觉解析的页数/嵌图上限，防止百页纯图扫描件拖垮单次上传接口。
+     * 单文档视觉解析并发度（运行在独立 visualPageExecutor 线程池，默认 4 路并发全量解析，绝不静默丢页）。
      */
-    private int maxVisualPagesPerDoc = 20;
+    private int visualConcurrency = 4;
+    /**
+     * 单页视觉解析超时/异常时的自动重试次数（默认重试 1 次；仍失败则显式写入审计告警）。
+     */
+    private int visualPageMaxRetries = 1;
     /**
      * PDFBox 页面转 PNG 渲染分辨率（DPI），默认 150 兼顾表格/印章文字清晰度与推理耗时。
      */

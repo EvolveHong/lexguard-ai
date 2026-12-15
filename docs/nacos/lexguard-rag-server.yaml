@@ -13,7 +13,8 @@ lexguard:
     vision-model: qwen-vl-plus
     visual-parser-mode: vlm
     sidecar-parse-url: ""
-    max-visual-pages-per-doc: 20
+    visual-concurrency: 4
+    visual-page-max-retries: 1
     visual-render-dpi: 150
   cors:
     allowed-origins: http://127.0.0.1:5173,http://localhost:5173

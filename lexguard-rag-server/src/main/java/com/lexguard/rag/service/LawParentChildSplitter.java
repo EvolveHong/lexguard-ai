@@ -205,6 +205,7 @@ public class LawParentChildSplitter {
             if (line.isEmpty() || TOC_ONLY_LINE.matcher(line).matches()) {
                 continue;
             }
+            // 1) 三层章节状态机：遇到上级标题时自动清空下级（如进入新“章”清空旧“节”）
             if (isHeadingLine(PART_PATTERN, line)) {
                 currentPart = normalizeHeadingTitle(line);
                 currentChapter = "";
@@ -221,6 +222,7 @@ public class LawParentChildSplitter {
                 continue;
             }
 
+            // 2) 正式条号状态机：要求条号单调递增且不命中语法引用续接词（如“第七十一条的规定”）
             Matcher m = ARTICLE_PATTERN.matcher(line);
             if (m.matches()) {
                 String mainCn = m.group(1);
@@ -234,6 +236,7 @@ public class LawParentChildSplitter {
 
                 if (candidateSeq > 0.0 && monotonicOk && !refFalseSplit) {
                     if (activeArticleNo == null && !preambleLines.isEmpty()) {
+                        // 首次遇到正式条文前，把前面收集的序言/前言/题注打包为 seq=0 父块，防止如《宪法》序言丢字
                         LawParentChunk preamble = buildPreambleParent(
                                 lawCode, lawName, version, effectiveDate, expireDate, preambleLines
                         );
@@ -241,6 +244,7 @@ public class LawParentChildSplitter {
                             parents.add(preamble);
                         }
                     } else if (activeArticleNo != null) {
+                        // 收尾上一条正式法条
                         String body = activeBody.toString().trim();
                         parents.add(buildParent(lawCode, lawName, version, activePart, activeChapter,
                                 activeArticleNo, activeSeq, effectiveDate, expireDate, body));
@@ -257,6 +261,7 @@ public class LawParentChildSplitter {
                 }
             }
 
+            // 3) 普通正文行：已进入正式法条则追加到当前条文，否则暂存进前置序言/题注缓冲区
             if (activeArticleNo != null) {
                 activeBody.append('\n').append(line);
             } else {

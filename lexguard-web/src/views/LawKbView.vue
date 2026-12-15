@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue';
+import { ref, reactive, computed, onMounted, onUnmounted } from 'vue';
 import { apiJson } from '../api/client';
 
 const lawDocs = ref([]);
@@ -8,7 +8,10 @@ const chunkInspect = ref(null);
 const chunkFilter = ref('');
 const lawBusy = ref(false);
 const lawUploadMsg = ref('');
+const lawUploadMsgType = ref('ok');
 const lawFileInput = ref(null);
+const pendingInspectDocId = ref(null);
+let parsingPollTimer = null;
 
 const lawForm = reactive({
   lawCode: 'LAW_ZAGL_CF',
@@ -19,6 +22,7 @@ const lawForm = reactive({
 });
 
 const docTypeLabels = {
+  AUTO: 'AI 自动识别中',
   STATUTE: '成文法',
   INTERPRETATION: '司法解释',
   GUIDELINE: '执法指引/红头通知',
@@ -54,6 +58,22 @@ const filteredInspectParents = computed(() => {
   );
 });
 
+function stopParsingPoll() {
+  if (parsingPollTimer) {
+    clearInterval(parsingPollTimer);
+    parsingPollTimer = null;
+  }
+}
+
+function syncParsingPolling(docs) {
+  const hasParsing = docs.some(d => d.status === 'PARSING');
+  if (hasParsing && !parsingPollTimer) {
+    parsingPollTimer = setInterval(loadLawDocs, 2000);
+  } else if (!hasParsing) {
+    stopParsingPoll();
+  }
+}
+
 async function loadLawDocs() {
   try {
     const [docs, stats] = await Promise.all([
@@ -62,8 +82,27 @@ async function loadLawDocs() {
     ]);
     lawDocs.value = docs;
     lawStats.value = stats;
-    if (docs.length > 0 && !chunkInspect.value) {
-      await inspectLawChunks(docs[0].id);
+    syncParsingPolling(docs);
+
+    // 若刚异步提交的文档已解析完成，自动加载切片浏览器或提示失败原因
+    if (pendingInspectDocId.value != null) {
+      const target = docs.find(d => d.id === pendingInspectDocId.value);
+      if (target && target.status === 'DRAFT') {
+        pendingInspectDocId.value = null;
+        const typeLabel = docTypeLabels[target.docType] || target.docType;
+        lawUploadMsgType.value = 'ok';
+        lawUploadMsg.value = `异步解析落 DRAFT 完成（docId=${target.id}）：策略【${typeLabel}】，切出 ${target.articleCount} 条父块，失真率 ${target.charLossRate}%${target.auditMissingNos ? '（存在审计提示，请查看下方横幅）' : ''}`;
+        await inspectLawChunks(target.id);
+      } else if (target && target.status === 'PARSE_FAILED') {
+        pendingInspectDocId.value = null;
+        lawUploadMsgType.value = 'info';
+        lawUploadMsg.value = `异步解析失败（docId=${target.id}）：${target.auditMissingNos || '请检查文档内容后重新上传'}`;
+      }
+    } else if (docs.length > 0 && !chunkInspect.value) {
+      const firstReady = docs.find(d => d.status !== 'PARSING');
+      if (firstReady) {
+        await inspectLawChunks(firstReady.id);
+      }
     }
   } catch (err) {
     console.warn('加载法律知识库(8084)失败:', err.message);
@@ -159,15 +198,18 @@ async function uploadLawFile() {
     fd.append('effectiveDate', lawForm.effectiveDate);
     fd.append('file', file);
     const data = await apiJson('/api/law/upload', { method: 'POST', body: fd });
-    const typeLabel = docTypeLabels[data.docType] || data.docType;
-    const clsHint = data.classificationSource === 'AI_AUTO'
-      ? `AI自动识别：${data.classificationReason}`
-      : (data.classificationSource === 'RULE_FALLBACK'
-        ? `规则指纹兜底：${data.classificationReason}`
-        : '手动指定');
-    lawUploadMsg.value = `切片落 DRAFT 成功：docId=${data.docId}，策略【${typeLabel}（${clsHint}）】，切出 ${data.articleCount} 条父块 / ${data.childCount} 个子块，失真率 ${data.charLossRate}%`;
-    await loadLawDocs();
-    await inspectLawChunks(data.docId);
+    if (data.status === 'PARSING') {
+      pendingInspectDocId.value = data.docId;
+      lawUploadMsgType.value = 'info';
+      lawUploadMsg.value = `已受理异步解析任务（docId=${data.docId}），后台双隔离线程池正在全量解析、智能路由与父子切片，页面每 2 秒自动刷新...`;
+      await loadLawDocs();
+    } else {
+      const typeLabel = docTypeLabels[data.docType] || data.docType;
+      lawUploadMsgType.value = 'ok';
+      lawUploadMsg.value = `切片落 DRAFT 成功：docId=${data.docId}，策略【${typeLabel}】，切出 ${data.articleCount} 条父块 / ${data.childCount} 个子块，失真率 ${data.charLossRate}%`;
+      await loadLawDocs();
+      await inspectLawChunks(data.docId);
+    }
   } catch (err) {
     alert(err.message);
   } finally {
@@ -190,17 +232,21 @@ async function publishLaw(docId) {
 }
 
 async function deleteLawDoc(doc) {
-  const isDraft = doc.status === 'DRAFT';
-  const tip = isDraft
-    ? `确认删除草稿版本「${doc.lawName}（${doc.lawCode}@${doc.version}）」吗？`
+  const isNonIndexed = ['DRAFT', 'PARSING', 'PARSE_FAILED'].includes(doc.status);
+  const tip = isNonIndexed
+    ? `确认删除未发布版本「${doc.lawName}（${doc.lawCode}@${doc.version}，状态 ${doc.status}）」吗？`
     : `⚠️ 版本「${doc.lawName}（${doc.lawCode}@${doc.version}）」当前处于 ${doc.status} 状态！\n强制删除将同步清理 MySQL 与 ES 中的全部父子切片和 1024 维向量，确认彻底删除吗？`;
   if (!confirm(tip)) return;
   lawBusy.value = true;
   try {
-    const res = await apiJson(`/api/law/${doc.id}?force=${!isDraft}`, { method: 'DELETE' });
+    const res = await apiJson(`/api/law/${doc.id}?force=${!isNonIndexed}`, { method: 'DELETE' });
+    if (pendingInspectDocId.value === doc.id) {
+      pendingInspectDocId.value = null;
+    }
     if (chunkInspect.value && chunkInspect.value.doc.id === doc.id) {
       chunkInspect.value = null;
     }
+    lawUploadMsgType.value = 'ok';
     lawUploadMsg.value = `已删除法规版本 ${res.lawCode}@${res.version}（清理 MySQL 父条文 ${res.deletedMysqlParents} 条，ES 父子索引 ${res.deletedEsDocs} 条）。`;
     await loadLawDocs();
   } catch (err) {
@@ -221,6 +267,7 @@ async function runLawSearch() {
 }
 
 onMounted(loadLawDocs);
+onUnmounted(stopParsingPoll);
 </script>
 
 <template>
@@ -272,7 +319,7 @@ onMounted(loadLawDocs);
           <input type="file" ref="lawFileInput" accept=".txt,.md,.docx,.pdf" />
           <button class="btn btn-primary" :disabled="lawBusy" @click="uploadLawFile">上传切片落 DRAFT</button>
         </div>
-        <div v-if="lawUploadMsg" class="status-banner ok"><span>{{ lawUploadMsg }}</span></div>
+        <div v-if="lawUploadMsg" class="status-banner" :class="lawUploadMsgType"><span>{{ lawUploadMsg }}</span></div>
 
         <table class="table">
           <thead>
@@ -293,12 +340,21 @@ onMounted(loadLawDocs);
                 <div class="mono muted">{{ d.lawCode }} · {{ d.version }} · {{ d.effectiveDate }} ~ {{ d.expireDate }}</div>
               </td>
               <td>
-                <span class="badge" :class="d.status === 'ACTIVE' ? 'badge-green' : (d.status === 'DRAFT' ? 'badge-amber' : 'badge-gray')">{{ d.status }}</span>
+                <span
+                  class="badge"
+                  :class="d.status === 'ACTIVE' ? 'badge-green' : (d.status === 'DRAFT' ? 'badge-amber' : (d.status === 'PARSING' ? 'badge-blue' : 'badge-gray'))"
+                  :style="d.status === 'PARSE_FAILED' ? 'background:#fee2e2;color:#b91c1c;' : ''"
+                >
+                  {{ d.status === 'PARSING' ? 'PARSING 解析中...' : d.status }}
+                </span>
+                <div v-if="d.status === 'PARSE_FAILED' && d.auditMissingNos" class="muted" style="color:#b91c1c;font-size:12px;margin-top:3px;max-width:200px;">
+                  {{ d.auditMissingNos }}
+                </div>
               </td>
-              <td class="mono">{{ d.articleCount }} 条 / {{ d.charLossRate }}%</td>
+              <td class="mono">{{ d.status === 'PARSING' ? '解析中...' : (d.articleCount + ' 条 / ' + d.charLossRate + '%') }}</td>
               <td @click.stop>
                 <div style="display:flex;gap:4px;flex-wrap:wrap;">
-                  <button class="btn btn-sm" @click="inspectLawChunks(d.id)">查看切片</button>
+                  <button v-if="d.status !== 'PARSING' && d.status !== 'PARSE_FAILED'" class="btn btn-sm" @click="inspectLawChunks(d.id)">查看切片</button>
                   <button v-if="d.status === 'DRAFT'" class="btn btn-sm btn-primary" :disabled="lawBusy" @click="publishLaw(d.id)">发布(Diff)</button>
                   <button class="btn btn-sm btn-danger" :disabled="lawBusy" @click="deleteLawDoc(d)">删除</button>
                 </div>

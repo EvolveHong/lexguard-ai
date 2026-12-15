@@ -79,9 +79,11 @@ public class HybridVisualLayoutParser implements VisualLayoutParser {
         String safeMime = (mimeType == null || mimeType.isBlank()) ? MimeTypeUtils.IMAGE_PNG_VALUE : mimeType;
         String safeHint = (sceneHint == null || sceneHint.isBlank()) ? "法律文档页面" : sceneHint;
 
+        // 政企内网生产模式：先走高吞吐 L2 Sidecar（MinerU / PP-StructureV3）吃掉常规扫描与框线表
         if ("sidecar".equals(normalizedMode()) && hasSidecarUrl()) {
             SidecarOutcome sidecar = callSidecar(imageBytes, safeMime, safeHint);
             if (sidecar != null && !sidecar.content().isBlank()) {
+                // 当置信度不足或命中流程图/统计图表等需语义理解区域时，自动升级到 L3 VLM 视觉模型兜底
                 boolean needL3Vlm = sidecar.confidence() < SIDECAR_CONFIDENCE_THRESHOLD || sidecar.hasUnparsedFigure();
                 if (!needL3Vlm) {
                     return sidecar.content();
@@ -99,6 +101,7 @@ public class HybridVisualLayoutParser implements VisualLayoutParser {
             log.warn("Sidecar parse returned empty for {}, attempting L3 VLM fallback.", safeHint);
         }
 
+        // 默认模式（visual-parser-mode=vlm）或 Sidecar 异常兜底：直连多模态视觉大模型
         if (!hasVlmKey()) {
             return "";
         }

@@ -27,6 +27,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -490,5 +494,209 @@ class LawRagCoreTest {
         assertThat(calledHints.getFirst()).contains("PDF第2页").contains("表格");
         assertThat(result).contains("Article 1 Plain electronic text page");
         assertThat(result).contains("【表格记录】项目：赌资较大 | 标准：500元以上");
+    }
+
+    @Test
+    void docxParserShouldStripPlainTextTocBlockWithoutSwallowingRealPreambleOrHeadings() throws IOException {
+        byte[] constitutionDocx;
+        try (XWPFDocument doc = new XWPFDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            String[] paras = {
+                    "中华人民共和国宪法",
+                    "（1982年12月4日通过，2018年3月11日第五次修正）",
+                    "目 录",
+                    "序 言",
+                    "第一章 总 纲",
+                    "第二章 公民的基本权利和义务",
+                    "第三章 国家机构",
+                    "第一节 全国人民代表大会",
+                    "第四章 国旗、国歌、国徽、首都",
+                    "序 言",
+                    "中国是世界上历史最悠久的国家之一。本宪法以法律的形式确认了中国各族人民奋斗的成果。",
+                    "第一章 总 纲",
+                    "第一条 中华人民共和国是工人阶级领导的、以工农联盟为基础的人民民主专政的社会主义国家。",
+                    "第二条 中华人民共和国的一切权力属于人民。"
+            };
+            for (String p : paras) {
+                doc.createParagraph().createRun().setText(p);
+            }
+            doc.write(out);
+            constitutionDocx = out.toByteArray();
+        }
+
+        LawDocParser parser = new LawDocParser();
+        String parsed = parser.parseToCleanText("中华人民共和国宪法.docx", new ByteArrayInputStream(constitutionDocx));
+
+        // 纯文本目录块中的章节列表必须被彻底剔除，正文中的真实“序 言”与“第一章 总 纲”必须完整保留
+        assertThat(parsed)
+                .doesNotContain("目 录")
+                .doesNotContain("第二章 公民的基本权利和义务")
+                .doesNotContain("第三章 国家机构")
+                .doesNotContain("第四章 国旗、国歌、国徽、首都")
+                .contains("序 言\n中国是世界上历史最悠久的国家之一")
+                .contains("第一章 总 纲\n第一条");
+
+        // 串联切片器：验证序言纯净无目录污染，第一条章节归属准确为“第一章 总纲”，失真率为 0%
+        LawSplitReport report = splitter.split(
+                "LAW_XF", "中华人民共和国宪法", "2018_v1", "STATUTE",
+                "2018-03-11", "9999-12-31", parsed
+        );
+        assertThat(report.getArticleCount()).isEqualTo(3);
+        assertThat(report.getCharLossRate()).isEqualTo(0.0);
+        assertThat(report.getParents().get(0).getArticleNo()).isEqualTo("序言");
+        assertThat(report.getParents().get(0).getFullText()).doesNotContain("第二章");
+        assertThat(report.getParents().get(1).getArticleNo()).isEqualTo("第一条");
+        assertThat(report.getParents().get(1).getChapterTitle()).isEqualTo("第一章 总纲");
+
+        // 防误删验证：若“目 录”后无真正目录列表、紧接唯一标题“序 言”与正文，不得误吞该标题
+        String noRealToc = "中华人民共和国宪法\n目 录\n序 言\n中国是世界上历史最悠久的国家之一。\n第一章 总 纲\n第一条 国体。";
+        String kept = parser.parseToCleanText("short.txt", new ByteArrayInputStream(noRealToc.getBytes()));
+        assertThat(kept).doesNotContain("目 录").contains("序 言\n中国是世界上历史最悠久的国家之一");
+    }
+
+    @Test
+    void pdfAdaptiveHeaderFooterShouldPreserveCompactBodyAndStripTallRepeatedHeaders() throws IOException {
+        LawDocParser parser = new LawDocParser();
+
+        // 场景 1：紧凑排版无页眉 PDF（正文位于顶部 4% 与底部 96%，旧版写死 8% 会全部误砍）
+        byte[] compactPdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            String[] words = {"alpha", "beta", "gamma", "delta"};
+            for (int i = 0; i < 4; i++) {
+                PDPage page = new PDPage(); // LETTER 612x792
+                doc.addPage(page);
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 11);
+                    // 顶部 ~4%（pdfY=760 -> yDirAdj≈32）
+                    cs.beginText();
+                    cs.newLineAtOffset(60, 760);
+                    cs.showText("Top compact body line " + words[i] + ".");
+                    cs.endText();
+                    // 底部 ~96%（pdfY=30 -> yDirAdj≈762）
+                    cs.beginText();
+                    cs.newLineAtOffset(60, 30);
+                    cs.showText("Bottom compact body line " + words[i] + ".");
+                    cs.endText();
+                }
+            }
+            doc.save(out);
+            compactPdf = out.toByteArray();
+        }
+
+        String compactParsed = parser.parseToCleanText("compact.pdf", new ByteArrayInputStream(compactPdf));
+        assertThat(compactParsed)
+                .contains("Top compact body line alpha.")
+                .contains("Bottom compact body line alpha.")
+                .contains("Top compact body line delta.")
+                .contains("Bottom compact body line delta.");
+
+        // 场景 2：高页眉（位于 10.1%，超过旧版 8%）+ 变化页码页脚（位于 94.3%）的多页 PDF
+        byte[] headerFooterPdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            for (int i = 1; i <= 4; i++) {
+                PDPage page = new PDPage();
+                doc.addPage(page);
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 11);
+                    // 顶部 10.1%（pdfY=712 -> yDirAdj≈80）跨页重复高页眉
+                    cs.beginText();
+                    cs.newLineAtOffset(60, 712);
+                    cs.showText("PUBLIC SECURITY LAW COMPENDIUM");
+                    cs.endText();
+                    // 正文主体
+                    cs.beginText();
+                    cs.newLineAtOffset(60, 500);
+                    cs.showText("Substantive body sentence on section " + i + ".");
+                    cs.endText();
+                    // 底部 94.3%（pdfY=45 -> yDirAdj≈747）跨页变化页码页脚
+                    cs.beginText();
+                    cs.newLineAtOffset(60, 45);
+                    cs.showText("Page " + i + " of 4");
+                    cs.endText();
+                }
+            }
+            doc.save(out);
+            headerFooterPdf = out.toByteArray();
+        }
+
+        String cleanedPdf = parser.parseToCleanText("with_headers.pdf", new ByteArrayInputStream(headerFooterPdf));
+        assertThat(cleanedPdf)
+                .doesNotContain("PUBLIC SECURITY LAW COMPENDIUM")
+                .doesNotContain("Page 1 of 4")
+                .doesNotContain("Page 4 of 4")
+                .contains("Substantive body sentence on section 1.")
+                .contains("Substantive body sentence on section 4.");
+    }
+
+    @Test
+    void pdfVisualParserShouldParseAllPagesConcurrentlyWithRetryAndExplicitFailureReport() throws IOException {
+        // 构造 24 页（超过原 20 页限制）全部带表格框线的 PDF，验证：
+        // 1) 100% 全页解析绝不截断（24 页全处理）；
+        // 2) 第 3 页首次失败后自动重试 1 次并成功；
+        // 3) 第 10 页连续失败后显式出现在 visualFailedLocations 中，绝不静默丢页！
+        byte[] pdf24Pages;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            for (int p = 1; p <= 24; p++) {
+                PDPage page = new PDPage();
+                doc.addPage(page);
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    for (int i = 0; i < 4; i++) {
+                        float y = 600 - i * 30;
+                        cs.moveTo(60, y);
+                        cs.lineTo(500, y);
+                    }
+                    for (int j = 0; j < 4; j++) {
+                        float x = 60 + j * 140;
+                        cs.moveTo(x, 600);
+                        cs.lineTo(x, 510);
+                    }
+                    cs.stroke();
+                }
+            }
+            doc.save(out);
+            pdf24Pages = out.toByteArray();
+        }
+
+        ConcurrentHashMap<String, AtomicInteger> attemptsByHint = new ConcurrentHashMap<>();
+        VisualLayoutParser stubVisual = new VisualLayoutParser() {
+            @Override
+            public String parseImage(byte[] imageBytes, String mimeType, String sceneHint) {
+                int attempt = attemptsByHint.computeIfAbsent(sceneHint, k -> new AtomicInteger()).incrementAndGet();
+                if (sceneHint.contains("PDF第3页") && attempt == 1) {
+                    return ""; // 模拟首次瞬时超时，验证自动重试
+                }
+                if (sceneHint.contains("PDF第10页")) {
+                    return ""; // 模拟重试后仍失败，验证显式上报失败页
+                }
+                return "第" + sceneHint + "视觉正文已还原。";
+            }
+
+            @Override
+            public boolean isAvailable() {
+                return true;
+            }
+        };
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            LexGuardLlmProperties props = new LexGuardLlmProperties();
+            props.setVisualPageMaxRetries(1);
+            LawDocParser parser = new LawDocParser(stubVisual, props, pool);
+
+            LawDocParser.ParseOutcome outcome = parser.parseWithDiagnostics("big_24p.pdf", new ByteArrayInputStream(pdf24Pages));
+
+            // 全部 24 页均被处理：23 页成功（含第 3 页重试成功），第 10 页显式上报失败（共尝试 2 次）
+            assertThat(attemptsByHint).hasSize(24);
+            assertThat(outcome.visualParsedCount()).isEqualTo(23);
+            assertThat(outcome.visualFailedLocations()).containsExactly("PDF第10页");
+            assertThat(outcome.cleanText()).contains("PDF第3页").contains("PDF第24页");
+            assertThat(attemptsByHint.entrySet().stream()
+                    .filter(e -> e.getKey().contains("PDF第3页"))
+                    .findFirst().orElseThrow().getValue().get()).isEqualTo(2);
+            assertThat(attemptsByHint.entrySet().stream()
+                    .filter(e -> e.getKey().contains("PDF第10页"))
+                    .findFirst().orElseThrow().getValue().get()).isEqualTo(2);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

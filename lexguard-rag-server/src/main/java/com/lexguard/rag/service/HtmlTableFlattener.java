@@ -46,20 +46,24 @@ public final class HtmlTableFlattener {
         List<List<String>> grid = new ArrayList<>();
         for (XWPFTableRow row : table.getRows()) {
             List<String> rowCells = new ArrayList<>();
-            int colCursor = 0;
+            int colCursor = 0; // 当前展开后的真实逻辑列号（受左侧 gridSpan 影响，可能大于物理 cell 下标）
             for (XWPFTableCell cell : row.getTableCells()) {
                 CTTcPr tcPr = cell.getCTTc() == null ? null : cell.getCTTc().getTcPr();
+
+                // 1) 解析横向合并列数（gridSpan，默认占 1 列）
                 int colSpan = 1;
                 if (tcPr != null && tcPr.isSetGridSpan() && tcPr.getGridSpan().getVal() != null) {
                     colSpan = Math.max(1, tcPr.getGridSpan().getVal().intValue());
                 }
+
+                // 2) 解析纵向合并延续标记（OOXML 规范：<w:vMerge/> 无 val 或 val="continue" 均表示延续上一行同列内容）
                 boolean isVMergeContinue = false;
                 if (tcPr != null && tcPr.isSetVMerge()) {
                     STMerge.Enum val = tcPr.getVMerge().getVal();
-                    // OOXML 规范：<w:vMerge/> 无 val 属性或 val="continue" 均表示延续上方单元格
                     isVMergeContinue = (val == null || val == STMerge.CONTINUE);
                 }
 
+                // 3) 展开当前单元格到二维网格：纵向延续格自动向下复制上一行同列文本
                 String cellText = extractDocxCellText(cell);
                 for (int s = 0; s < colSpan; s++) {
                     String resolved = cellText;
@@ -137,12 +141,14 @@ public final class HtmlTableFlattener {
         }
 
         List<List<String>> grid = new ArrayList<>();
+        // activeRowSpans 记录尚未消费完的纵向合并格：key = 逻辑列号，value = (要延续的文本, 剩余向下跨行数)
         Map<Integer, SpanCarry> activeRowSpans = new HashMap<>();
         int explicitHeaderRows = 0;
         boolean sawBodyRow = false;
         boolean hasExplicitThead = !tableEl.select("thead tr").isEmpty();
 
         for (Element tr : trList) {
+            // 位于 <thead> 内或整行均为 <th> 的顶部行视为显式表头（支持 2 级以上多级嵌套表头）
             boolean inThead = tr.parent() != null && "thead".equalsIgnoreCase(tr.parent().tagName());
             Elements cells = tr.select("> th, > td");
             boolean allTh = !cells.isEmpty() && cells.stream().allMatch(c -> "th".equalsIgnoreCase(c.tagName()));
@@ -156,6 +162,7 @@ public final class HtmlTableFlattener {
             int col = 0;
 
             for (Element cell : cells) {
+                // 若当前列被上方 rowspan 占据，先消耗延续值并右移列游标
                 while (activeRowSpans.containsKey(col)) {
                     row.add(consumeCarry(activeRowSpans, col));
                     col++;
@@ -164,6 +171,7 @@ public final class HtmlTableFlattener {
                 int colSpan = parseSpan(cell.attr("colspan"));
                 String val = cleanCell(cell.text());
 
+                // 横向铺开 colspan，同时把跨行单元格登记到 activeRowSpans 供后续行自动填充
                 for (int cs = 0; cs < colSpan; cs++) {
                     row.add(val);
                     if (rowSpan > 1) {

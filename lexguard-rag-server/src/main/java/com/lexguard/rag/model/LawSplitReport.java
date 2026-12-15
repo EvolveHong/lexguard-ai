@@ -17,6 +17,7 @@ public class LawSplitReport {
     private String lawName;
     private String version;
     private String docType;
+    private String status;
     private String classificationSource;
     private String classificationReason;
     private int articleCount;

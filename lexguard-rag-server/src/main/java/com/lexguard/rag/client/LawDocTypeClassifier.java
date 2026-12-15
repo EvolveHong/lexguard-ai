@@ -252,15 +252,18 @@ public class LawDocTypeClassifier {
             return "【全文（短文档完整保留，共" + len + "字）】\n" + text;
         }
 
+        // 1) 首段与尾段均对齐到最近换行边界，尽量保持完整自然段不被腰斩
         int headEnd = alignEndToNewline(text, HEAD_CHARS, Math.max(0, HEAD_CHARS - 250), HEAD_CHARS + 120);
         int tailStart = alignStartToNewline(text, len - TAIL_CHARS, Math.max(headEnd, len - TAIL_CHARS - 120), Math.min(len, len - TAIL_CHARS + 180));
 
         String head = text.substring(0, headEnd).trim();
         String tail = text.substring(tailStart).trim();
 
+        // 2) 中段取全文约 42% 位置（专门绕开《宪法》2100 字长序言、红头目录页与多人判决书被告人清单）
         int availableMid = tailStart - headEnd;
         String middle;
         if (availableMid <= MIDDLE_CHARS + 120) {
+            // 中间剩余跨度本身不长，直接完整保留避免与首尾重叠
             middle = text.substring(headEnd, tailStart).trim();
         } else {
             int idealMidStart = Math.clamp((int) (len * 0.42), headEnd, tailStart - MIDDLE_CHARS);

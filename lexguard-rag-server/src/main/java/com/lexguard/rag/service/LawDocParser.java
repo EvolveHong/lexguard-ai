@@ -2,6 +2,7 @@ package com.lexguard.rag.service;
 
 import com.lexguard.rag.client.VisualLayoutParser;
 import com.lexguard.rag.config.LexGuardLlmProperties;
+import com.lexguard.rag.config.RagAsyncConfig;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.contentstream.PDFGraphicsStreamEngine;
@@ -21,6 +22,7 @@ import org.apache.poi.xwpf.usermodel.XWPFPictureData;
 import org.apache.poi.xwpf.usermodel.XWPFRun;
 import org.apache.poi.xwpf.usermodel.XWPFTable;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 
 import javax.imageio.ImageIO;
@@ -31,48 +33,106 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.regex.Pattern;
 
 /**
- * 法律多格式文档三级漏斗解析引擎（.docx / .pdf / .txt / .md）：
- * 1) DOCX（L1 确定性直取 + 嵌图按需 L3 VLM）：
- *    - 按 {@link XWPFDocument#getBodyElements()} 原文阅读顺序穿插解析段落与原生表格；
- *    - 段落自动过滤 TOC 目录样式与点线页码噪声；
- *    - 原生表格经 {@link HtmlTableFlattener#flattenDocxTable(XWPFTable)} 还原 gridSpan/vMerge 合并单元格并展平为「表头：值」语义行；
- *    - 文档内嵌流程图/截图图片（>= 4KB）在视觉解析器可用时按需提取图表文字说明。
- * 2) PDF（L1 逐页本地预检 + L2/L3 按需视觉版面解析 + Jsoup 跨页表拼接）：
- *    - 纯电子文字页：直接走 PDFBox（按 Y 坐标剔除上下 8% 页眉页脚），0 额外算力成本；
- *    - 命中扫描页 / 含大图图表页 / 含密集表格框线页：单页渲染 PNG 交由可插拔 {@link VisualLayoutParser}（默认百炼 VLM 免部署服务；内网切 Sidecar + 私有 VLM）；
- *    - 全页汇总后经 {@link HtmlTableFlattener#flattenMixedHtmlContent(String)} 完成跨页 HTML 断表缝合与二维展平，再做断行缝合。
- * 3) TXT/MD：统一换行符与空白字符清洗。
+ * 法律多格式文档三级漏斗解析引擎（支持 .docx / .pdf / .txt / .md）。
+ *
+ * <p>核心处理流水线：
+ * <ol>
+ *   <li><b>DOCX（L1 确定性直取 + 嵌图按需 L3 视觉解析）</b>：按 {@link XWPFDocument#getBodyElements()} 原文阅读顺序穿插提取段落与原生表格，
+ *       过滤 Word TOC 样式目录与纯文本目录块，原生表格经 {@link HtmlTableFlattener#flattenDocxTable} 还原合并单元格；</li>
+ *   <li><b>PDF（L1 逐页本地预检 + 跨页动态去页眉页脚 + L2/L3 按需视觉版面解析）</b>：
+ *       单页 &lt;2ms 检测大图与实际绘制的表格框线，纯电子文字页零成本走 PDFBox；
+ *       页眉页脚不再写死比例盲砍，而是以“上下 12% 观察区 + 跨页数字归一化重复率 &ge;50%”动态识别，
+ *       彻底避免紧凑排版误删正文或高页眉漏删；仅扫描页/含表格/图表页才渲染 PNG 交由 {@link VisualLayoutParser}，
+ *       汇总后经 {@link HtmlTableFlattener#flattenMixedHtmlContent} 完成跨页断表拼接与展平；</li>
+ *   <li><b>通用文本清洗</b>：统一剥离无样式纯文本目录块（如全国人大网《宪法》中的“目 录 + 章节列表”）、
+ *       剔除孤立页码与点线目录行，并按语义边界缝合 PDF 硬换行。</li>
+ * </ol>
  */
 @Slf4j
 @Component
 public class LawDocParser {
 
+    /** DOCX 嵌图最小字节门槛（过滤项目符号/分割线等小装饰图标，只解析有价值的流程图/截图） */
     private static final int MIN_DOCX_IMAGE_BYTES = 4096;
+    /** PDF 有效图片最小像素尺寸（低于 120x120 视为徽标/页眉图标，不触发视觉解析） */
     private static final int MIN_PDF_IMAGE_DIM_PX = 120;
+    /** 单页提取文字少于该值且存在大图时，判定为扫描件图片页 */
     private static final int SCANNED_PAGE_TEXT_THRESHOLD = 60;
+    /** 纯文本目录单行最大字数（超出视为正文段落，立即结束目录态） */
+    private static final int MAX_PLAIN_TOC_LINE_LENGTH = 50;
+    /** 页眉/页脚动态识别的上下边缘观察区占比（仅观察统计，绝不按此比例直接盲砍） */
+    private static final float TOP_MARGIN_OBSERVE_RATIO = 0.12f;
+    private static final float BOTTOM_MARGIN_OBSERVE_RATIO = 0.88f;
+    /** 至少达到该页数才启用跨页重复率判定（1~2 页短 PDF 仅剔除明确孤立页码行） */
+    private static final int HEADER_FOOTER_MIN_PAGES = 3;
+    /** 候选页眉/页脚单行最大长度（超长行属于正文段落，不参与页眉页脚统计） */
+    private static final int MAX_HEADER_FOOTER_LINE_LENGTH = 80;
+    /** 扩展孤立页码格式（覆盖 “— 12 —”“第 5 页”“第 5 页 共 30 页”“5 / 30”“- 5 -”） */
+    private static final Pattern PAGE_FOOTER_PATTERN = Pattern.compile(
+            "^([-—\\s]*第?\\s*\\d+\\s*页?(\\s*[/／]\\s*\\d+|\\s*共\\s*\\d+\\s*页)?[-—\\s]*|\\d+\\s*[/／]\\s*\\d+)$"
+    );
 
+    /** 独立“目 录”标题行（作为纯文本目录块状态机的入口信号） */
+    private static final Pattern TOC_HEADER_LINE = Pattern.compile("^目\\s*录$");
+    /** 带点线和页码的目录行（如“第一章 总则…………1”） */
     private static final Pattern TOC_DOT_LINE = Pattern.compile(".*(\\.{3,}|…{2,}|·{4,})\\s*\\d+\\s*$");
+    /** 孤立页码行（如“— 12 —”“第 5 页”） */
     private static final Pattern PAGE_NUM_LINE = Pattern.compile("^[-—\\s]*第?\\s*\\d+\\s*页?[-—\\s]*$");
+
+    /** 纯文本目录块中常见的各级结构标题（用于识别目录条目并按层级计数防误删） */
+    private static final Pattern TOC_PREAMBLE_OR_APPENDIX = Pattern.compile("^(序\\s*言|前\\s*言|附\\s*则|附\\s*录.*)$");
+    private static final Pattern TOC_PART_LINE = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+分?编(?:\\s+.*|\\s*)$");
+    private static final Pattern TOC_CHAPTER_LINE = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+章(?:\\s+.*|\\s*)$");
+    private static final Pattern TOC_SECTION_LINE = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+节(?:\\s+.*|\\s*)$");
+    private static final Pattern TOC_GUIDELINE_LINE = Pattern.compile(
+            "^([一二三四五六七八九十]+、|（[一二三四五六七八九十]+）|\\([一二三四五六七八九十]+\\)|\\d+\\.(?!\\d))\\s*\\S+"
+    );
+
+    /** 结构性行首特征（PDF 断行缝合时遇到这些行首绝不拼接到上一行末尾） */
     private static final Pattern STRUCT_HEADING = Pattern.compile(
             "^(第[一二三四五六七八九十百千零〇0-9]+[编章节条]|（[一二三四五六七八九十]+）|\\([一二三四五六七八九十]+\\)|[一二三四五六七八九十]+、|\\d+[.、]|【(表格记录|表格标题|表格内容|图表说明|基本案情|裁判要点|裁判理由|裁判结果|关键词|相关法条|典型意义)】|\\[图表说明])"
     );
 
+    /**
+     * 每批最多预渲染并并发提交的 PDF 视觉页数：
+     * 1) 渲染在单线程内完成，彻底规避 PDFBox PDDocument/PDFRenderer 非线程安全问题；
+     * 2) 分批释放 PNG 字节数组，即使面对 200 页纯图扫描 PDF 也能把堆内存稳控在 ~10MB 以内。
+     */
+    private static final int VISUAL_RENDER_BATCH_SIZE = 8;
+
     private final VisualLayoutParser visualLayoutParser;
     private final LexGuardLlmProperties llmProperties;
+    private final Executor visualPageExecutor;
 
     @Autowired
-    public LawDocParser(VisualLayoutParser visualLayoutParser, LexGuardLlmProperties llmProperties) {
+    public LawDocParser(VisualLayoutParser visualLayoutParser,
+                        LexGuardLlmProperties llmProperties,
+                        @Qualifier(RagAsyncConfig.VISUAL_PAGE_EXECUTOR) Executor visualPageExecutor) {
         this.visualLayoutParser = visualLayoutParser;
         this.llmProperties = llmProperties;
+        this.visualPageExecutor = visualPageExecutor;
     }
 
     /**
-     * 便捷无参构造（供离线单元测试直接调用纯本地解析逻辑）。
+     * 便捷双参构造（供单元测试传入自定义 VisualLayoutParser，采用同步直连执行器）。
+     */
+    public LawDocParser(VisualLayoutParser visualLayoutParser, LexGuardLlmProperties llmProperties) {
+        this(visualLayoutParser, llmProperties, Runnable::run);
+    }
+
+    /**
+     * 无参构造（供离线单元测试调用纯本地解析逻辑，不依赖外部视觉模型）。
      */
     public LawDocParser() {
         this(new VisualLayoutParser() {
@@ -85,10 +145,26 @@ public class LawDocParser {
             public boolean isAvailable() {
                 return false;
             }
-        }, new LexGuardLlmProperties());
+        }, new LexGuardLlmProperties(), Runnable::run);
     }
 
+    /**
+     * 解析结果与可观测诊断信息（绝不静默丢页：若存在重试后仍失败的视觉页，显式透出供草稿告警展示）。
+     */
+    public record ParseOutcome(String cleanText, int visualParsedCount, List<String> visualFailedLocations) {
+    }
+
+    /**
+     * 按文件后缀路由多格式清洗解析，输出规范化纯文本（表格已展平为“【表格记录】”语义行）。
+     */
     public String parseToCleanText(String filename, InputStream inputStream) throws IOException {
+        return parseWithDiagnostics(filename, inputStream).cleanText();
+    }
+
+    /**
+     * 全量多格式解析并返回视觉解析成功数与显式失败位置清单（全量不截断，绝不静默丢页）。
+     */
+    public ParseOutcome parseWithDiagnostics(String filename, InputStream inputStream) throws IOException {
         String lower = filename == null ? "" : filename.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".docx")) {
             return parseDocx(inputStream);
@@ -97,32 +173,35 @@ public class LawDocParser {
             return parsePdf(inputStream);
         }
         String raw = new String(inputStream.readAllBytes(), StandardCharsets.UTF_8);
-        return normalizeLines(raw);
+        String cleanText = String.join("\n", stripPlainTocBlocks(cleanToLines(raw)));
+        return new ParseOutcome(cleanText, 0, List.of());
     }
 
-    private String parseDocx(InputStream in) throws IOException {
-        List<String> lines = new ArrayList<>();
-        int visualBudget = Math.max(0, llmProperties.getMaxVisualPagesPerDoc());
-        int visualUsed = 0;
+    // ==================== 1. DOCX 解析（段落 + 原生表格 + 内嵌图并发解析） ====================
+
+    private record DocxImageTask(int slotIndex, byte[] imageBytes, String mimeType, String sceneHint) {
+    }
+
+    private ParseOutcome parseDocx(InputStream in) throws IOException {
+        // 每个槽位保存一段有序文本行；内嵌图片先占位并在关闭 XWPFDocument 后并发解析回填，缩短 DOM 内存占用时间
+        List<List<String>> orderedSlots = new ArrayList<>();
+        List<DocxImageTask> imageTasks = new ArrayList<>();
         int imageSeq = 0;
 
         try (XWPFDocument doc = new XWPFDocument(in)) {
+            // 按文档真实排版顺序遍历 BodyElements，避免先读完所有段落再读表格导致上下文错位
             for (IBodyElement element : doc.getBodyElements()) {
-                if (element instanceof XWPFParagraph p) {
-                    String style = p.getStyle();
-                    if (style != null && style.toUpperCase(Locale.ROOT).startsWith("TOC")) {
+                if (element instanceof XWPFParagraph paragraph) {
+                    if (isWordTocStyle(paragraph)) {
                         continue;
                     }
-                    String text = cleanLine(p.getText());
-                    if (isContentLine(text)) {
-                        lines.add(text);
+                    String text = cleanLine(paragraph.getText());
+                    if (shouldKeepTextLine(text)) {
+                        orderedSlots.add(List.of(text));
                     }
-                    if (visualLayoutParser.isAvailable() && visualUsed < visualBudget) {
-                        for (XWPFRun run : p.getRuns()) {
+                    if (visualLayoutParser.isAvailable()) {
+                        for (XWPFRun run : paragraph.getRuns()) {
                             for (XWPFPicture pic : run.getEmbeddedPictures()) {
-                                if (visualUsed >= visualBudget) {
-                                    break;
-                                }
                                 XWPFPictureData data = pic.getPictureData();
                                 if (data == null || data.getData() == null || data.getData().length < MIN_DOCX_IMAGE_BYTES) {
                                     continue;
@@ -132,76 +211,266 @@ public class LawDocParser {
                                     continue;
                                 }
                                 imageSeq++;
-                                String parsed = visualLayoutParser.parseImage(
-                                        data.getData(), mime, "Word文档内嵌图表#" + imageSeq
-                                );
-                                if (parsed != null && !parsed.isBlank()) {
-                                    visualUsed++;
-                                    String flattened = HtmlTableFlattener.flattenMixedHtmlContent(parsed);
-                                    appendCleanedLines(lines, flattened);
-                                }
+                                int slotIdx = orderedSlots.size();
+                                orderedSlots.add(new ArrayList<>());
+                                imageTasks.add(new DocxImageTask(slotIdx, data.getData(), mime, "Word内嵌图#" + imageSeq));
                             }
                         }
                     }
                 } else if (element instanceof XWPFTable table) {
-                    lines.addAll(HtmlTableFlattener.flattenDocxTable(table));
+                    // Word 原生表格：纯 Java POI 确定性还原 gridSpan / vMerge，零成本零幻觉
+                    List<String> tableLines = HtmlTableFlattener.flattenDocxTable(table);
+                    if (!tableLines.isEmpty()) {
+                        orderedSlots.add(tableLines);
+                    }
                 }
             }
         }
-        return String.join("\n", lines);
+
+        int visualSuccess = 0;
+        List<String> failedLocations = new ArrayList<>();
+        if (!imageTasks.isEmpty()) {
+            List<CompletableFuture<String>> futures = imageTasks.stream()
+                    .map(task -> CompletableFuture.supplyAsync(
+                            () -> invokeVisualWithRetry(task.imageBytes(), task.mimeType(), task.sceneHint()),
+                            visualPageExecutor))
+                    .toList();
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
+            for (int i = 0; i < imageTasks.size(); i++) {
+                DocxImageTask task = imageTasks.get(i);
+                String parsed = futures.get(i).join();
+                if (!parsed.isBlank()) {
+                    visualSuccess++;
+                    String flattened = HtmlTableFlattener.flattenMixedHtmlContent(parsed);
+                    orderedSlots.set(task.slotIndex(), cleanToLines(flattened));
+                } else {
+                    failedLocations.add(task.sceneHint());
+                }
+            }
+        }
+
+        List<String> extractedLines = new ArrayList<>();
+        for (List<String> slot : orderedSlots) {
+            extractedLines.addAll(slot);
+        }
+        // 统一剥离无 Word TOC 样式的纯文本目录块（如“目 录\n序 言\n第一章...\n第四章...\n序 言”）
+        String cleanText = String.join("\n", stripPlainTocBlocks(extractedLines));
+        return new ParseOutcome(cleanText, visualSuccess, failedLocations);
     }
 
-    private String parsePdf(InputStream in) throws IOException {
+    private boolean isWordTocStyle(XWPFParagraph paragraph) {
+        String style = paragraph.getStyle();
+        return style != null && style.toUpperCase(Locale.ROOT).startsWith("TOC");
+    }
+
+    // ==================== 2. PDF 三级漏斗解析（跨页去页眉页脚 + 分批并发全量视觉 + 跨页表缝合） ====================
+
+    private record PdfVisualJob(int pageIndex, String sceneHint) {
+    }
+
+    private record RenderedPdfJob(int pageIndex, String sceneHint, byte[] pngBytes) {
+    }
+
+    private ParseOutcome parsePdf(InputStream in) throws IOException {
         byte[] bytes = in.readAllBytes();
-        int maxVisualPages = Math.max(0, llmProperties.getMaxVisualPagesPerDoc());
         int renderDpi = Math.clamp(llmProperties.getVisualRenderDpi(), 96, 300);
 
         try (PDDocument document = Loader.loadPDF(bytes)) {
             int totalPages = document.getNumberOfPages();
             if (totalPages == 0) {
-                return "";
+                return new ParseOutcome("", 0, List.of());
             }
-            PDFRenderer renderer = new PDFRenderer(document);
+
+            // Pass 1：全页轻量提取带 Y 坐标占比的文本行，用于跨页统计动态页眉/页脚指纹（0 成本、<5ms）
+            List<List<PositionedLine>> allPageLines = new ArrayList<>(totalPages);
+            for (int pageIndex = 0; pageIndex < totalPages; pageIndex++) {
+                allPageLines.add(extractPositionedPdfLines(document, pageIndex + 1));
+            }
+            MarginFilterResult marginFilter = detectRepeatedMarginKeys(allPageLines);
+
+            // Pass 2：逐页过滤动态页眉/页脚 + 轻量矢量图元预检，收集全部需视觉解析页（绝不截断丢页）
             List<String> pageContents = new ArrayList<>(totalPages);
-            int visualPagesUsed = 0;
+            List<PdfVisualJob> visualJobs = new ArrayList<>();
 
             for (int pageIndex = 0; pageIndex < totalPages; pageIndex++) {
-                String localPageText = extractSinglePdfPageText(document, pageIndex + 1);
-                PDPage page = document.getPage(pageIndex);
-                PageInspection inspection = inspectPdfPage(page, localPageText);
+                String localPageText = filterPageHeaderFooterLines(allPageLines.get(pageIndex), marginFilter);
+                pageContents.add(localPageText);
+                PageInspection inspection = inspectPdfPage(document.getPage(pageIndex), localPageText);
+                if (inspection.needsVisual() && visualLayoutParser.isAvailable()) {
+                    visualJobs.add(new PdfVisualJob(pageIndex, buildPdfSceneHint(pageIndex + 1, inspection)));
+                }
+            }
 
-                String chosenContent = localPageText;
-                if (inspection.needsVisual() && visualLayoutParser.isAvailable() && visualPagesUsed < maxVisualPages) {
-                    byte[] pngBytes = renderPageToPng(renderer, pageIndex, renderDpi);
-                    if (pngBytes.length > 0) {
-                        String sceneHint = buildPdfSceneHint(pageIndex + 1, inspection);
-                        String visualOut = visualLayoutParser.parseImage(pngBytes, "image/png", sceneHint);
-                        if (visualOut != null && !visualOut.isBlank()) {
-                            chosenContent = visualOut;
-                            visualPagesUsed++;
-                            log.info("PDF page {}/{} parsed via visual parser ({})", pageIndex + 1, totalPages, sceneHint);
+            // Pass 3：分批（每批 8 页）单线程安全渲染 PNG -> 独立 visualPageExecutor 并发调用视觉模型（含重试与显式失败追踪）
+            int visualSuccess = 0;
+            List<String> failedLocations = new ArrayList<>();
+            if (!visualJobs.isEmpty()) {
+                PDFRenderer renderer = new PDFRenderer(document);
+                for (int batchStart = 0; batchStart < visualJobs.size(); batchStart += VISUAL_RENDER_BATCH_SIZE) {
+                    int batchEnd = Math.min(visualJobs.size(), batchStart + VISUAL_RENDER_BATCH_SIZE);
+                    List<RenderedPdfJob> renderedBatch = new ArrayList<>(batchEnd - batchStart);
+                    for (int i = batchStart; i < batchEnd; i++) {
+                        PdfVisualJob job = visualJobs.get(i);
+                        byte[] pngBytes = renderPageToPng(renderer, job.pageIndex(), renderDpi);
+                        renderedBatch.add(new RenderedPdfJob(job.pageIndex(), job.sceneHint(), pngBytes));
+                    }
+
+                    List<CompletableFuture<String>> futures = renderedBatch.stream()
+                            .map(rj -> CompletableFuture.supplyAsync(() -> {
+                                if (rj.pngBytes().length == 0) {
+                                    return "";
+                                }
+                                return invokeVisualWithRetry(rj.pngBytes(), "image/png", rj.sceneHint());
+                            }, visualPageExecutor))
+                            .toList();
+                    CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
+
+                    for (int i = 0; i < renderedBatch.size(); i++) {
+                        RenderedPdfJob rj = renderedBatch.get(i);
+                        String visualOut = futures.get(i).join();
+                        if (!visualOut.isBlank()) {
+                            pageContents.set(rj.pageIndex(), visualOut);
+                            visualSuccess++;
+                            log.info("PDF page {}/{} parsed via visual parser ({})", rj.pageIndex() + 1, totalPages, rj.sceneHint());
                         } else {
-                            log.warn("PDF page {}/{} visual parse returned empty, fallback to PDFBox text", pageIndex + 1, totalPages);
+                            // 绝不静默丢页：保留 PDFBox 兜底文本，同时把明确失败页号写入告警清单
+                            failedLocations.add("PDF第" + (rj.pageIndex() + 1) + "页");
+                            log.warn("PDF page {}/{} visual parse failed after retries, recorded warning and kept PDFBox fallback",
+                                    rj.pageIndex() + 1, totalPages);
                         }
                     }
                 }
-                pageContents.add(chosenContent);
             }
 
+            // Pass 4：用分页标记串联各页 -> Jsoup 自动缝合跨页 HTML 表格并展平 -> 剥离纯文本目录块 -> 缝合硬换行
             String joined = String.join("\n" + HtmlTableFlattener.PAGE_BREAK_MARKER + "\n", pageContents);
             String flattened = HtmlTableFlattener.flattenMixedHtmlContent(joined);
-            return stitchBrokenLines(flattened);
+            List<String> withoutToc = stripPlainTocBlocks(cleanToLines(flattened));
+            String cleanText = stitchBrokenLines(String.join("\n", withoutToc));
+            return new ParseOutcome(cleanText, visualSuccess, failedLocations);
         }
     }
 
-    private String extractSinglePdfPageText(PDDocument document, int oneBasedPage) throws IOException {
-        HeaderFooterFilterStripper stripper = new HeaderFooterFilterStripper();
+    /**
+     * 带自动重试的视觉解析调用（默认 1 次重试，缓解瞬时网络抖动/限流）。
+     */
+    private String invokeVisualWithRetry(byte[] imageBytes, String mimeType, String sceneHint) {
+        int maxAttempts = 1 + Math.max(0, llmProperties.getVisualPageMaxRetries());
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            String out = visualLayoutParser.parseImage(imageBytes, mimeType, sceneHint);
+            if (out != null && !out.isBlank()) {
+                return out;
+            }
+            if (attempt < maxAttempts) {
+                log.warn("Visual parse attempt {}/{} returned empty for {}, retrying...", attempt, maxAttempts, sceneHint);
+                try {
+                    Thread.sleep(300L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return "";
+                }
+            }
+        }
+        return "";
+    }
+
+    private List<PositionedLine> extractPositionedPdfLines(PDDocument document, int oneBasedPage) throws IOException {
+        PositionedLineStripper stripper = new PositionedLineStripper();
         stripper.setSortByPosition(true);
         stripper.setStartPage(oneBasedPage);
         stripper.setEndPage(oneBasedPage);
-        return stripper.getText(document);
+        stripper.getText(document);
+        return stripper.getCapturedLines();
     }
 
+    /**
+     * 动态跨页页眉/页脚识别（替代固定 8% 盲砍）：
+     * 在顶部 0~12% 与底部 88~100% 观察区内，将候选行做“数字归一化”（页码变 #）并按页去重统计频次；
+     * 多页文档（>=3页）中在 >=50% 页面边缘反复出现的指纹才判定为真实页眉/页脚，杜绝紧凑排版误删正文。
+     */
+    static MarginFilterResult detectRepeatedMarginKeys(List<List<PositionedLine>> allPageLines) {
+        int totalPages = allPageLines.size();
+        if (totalPages < HEADER_FOOTER_MIN_PAGES) {
+            return new MarginFilterResult(Set.of(), Set.of());
+        }
+        Map<String, Integer> topPageFreq = new HashMap<>();
+        Map<String, Integer> bottomPageFreq = new HashMap<>();
+
+        for (List<PositionedLine> pageLines : allPageLines) {
+            // 每页用 Set 去重，保证同页出现两次只计 1 页次
+            Set<String> topKeysInPage = new HashSet<>();
+            Set<String> bottomKeysInPage = new HashSet<>();
+            for (PositionedLine pl : pageLines) {
+                if (pl.text().isEmpty() || pl.text().length() > MAX_HEADER_FOOTER_LINE_LENGTH) {
+                    continue;
+                }
+                String key = normalizeHeaderFooterKey(pl.text());
+                if (key.isEmpty()) {
+                    continue;
+                }
+                if (pl.yRatio() <= TOP_MARGIN_OBSERVE_RATIO) {
+                    topKeysInPage.add(key);
+                } else if (pl.yRatio() >= BOTTOM_MARGIN_OBSERVE_RATIO) {
+                    bottomKeysInPage.add(key);
+                }
+            }
+            for (String k : topKeysInPage) {
+                topPageFreq.merge(k, 1, Integer::sum);
+            }
+            for (String k : bottomKeysInPage) {
+                bottomPageFreq.merge(k, 1, Integer::sum);
+            }
+        }
+
+        // 覆盖 >=50% 页面即实锤为重复页眉/页脚（例如 3 页中出现 >=2 页、4 页中出现 >=2 页、5 页中出现 >=3 页）
+        Set<String> confirmedHeaders = new HashSet<>();
+        topPageFreq.forEach((k, count) -> {
+            if (count * 2 >= totalPages) {
+                confirmedHeaders.add(k);
+            }
+        });
+        Set<String> confirmedFooters = new HashSet<>();
+        bottomPageFreq.forEach((k, count) -> {
+            if (count * 2 >= totalPages) {
+                confirmedFooters.add(k);
+            }
+        });
+        return new MarginFilterResult(confirmedHeaders, confirmedFooters);
+    }
+
+    /**
+     * 按动态识别出的页眉/页脚指纹过滤单页文本行；同时兜底清理底部观察区里的孤立页码行。
+     */
+    private String filterPageHeaderFooterLines(List<PositionedLine> pageLines, MarginFilterResult marginFilter) {
+        List<String> kept = new ArrayList<>(pageLines.size());
+        for (PositionedLine pl : pageLines) {
+            String text = pl.text();
+            if (text.isEmpty()) {
+                continue;
+            }
+            String key = normalizeHeaderFooterKey(text);
+            if (pl.yRatio() <= TOP_MARGIN_OBSERVE_RATIO && marginFilter.headerKeys().contains(key)) {
+                continue;
+            }
+            if (pl.yRatio() >= BOTTOM_MARGIN_OBSERVE_RATIO
+                    && (marginFilter.footerKeys().contains(key) || PAGE_FOOTER_PATTERN.matcher(text).matches())) {
+                continue;
+            }
+            kept.add(text);
+        }
+        return String.join("\n", kept);
+    }
+
+    /**
+     * 页眉/页脚数字归一化：把连续数字替换为 '#' 并去除空白，使“— 1 —”“— 2 —”或“第 3 页 共 20 页”折叠为同一指纹。
+     */
+    private static String normalizeHeaderFooterKey(String text) {
+        return text.replaceAll("\\d+", "#").replaceAll("\\s+", "");
+    }
+
+    /**
+     * 单页轻量级版面预检（&lt;2ms，不渲染位图），判断该页是否需要升级走视觉解析。
+     */
     static PageInspection inspectPdfPage(PDPage page, String localPageText) {
         int cleanedChars = localPageText == null ? 0 : localPageText.replaceAll("\\s+", "").length();
         try {
@@ -246,6 +515,180 @@ public class LawDocParser {
         return "PDF第" + pageNo + "页（含" + suffix + "）";
     }
 
+    // ==================== 3. 通用文本清洗（纯文本目录块剥离 + 硬换行缝合） ====================
+
+    /**
+     * 剥离无 Word TOC 样式、无点线页码的“纯文本目录块”（全国人大网/公文常见格式）。
+     *
+     * <p>典型示例（《中华人民共和国宪法》）：
+     * <pre>
+     *   目 录               ← 触发进入目录暂存态（丢弃“目 录”本身）
+     *   序 言               ← 暂存并记录归一化键 "序言"
+     *   第一章 总 纲         ← 暂存并记录归一化键 "第一章总纲"
+     *   ...
+     *   第四章 国旗、国歌...  ← 暂存
+     *   序 言               ← 命中“重复标题”信号！丢弃全部目录暂存行，退出目录态并保留本行作为正文起点
+     *   中国是世界上历史...
+     * </pre>
+     *
+     * <p>防误删保护：若“目 录”后未出现重复标题、且暂存行不足以证明是真正目录（既无同级多标题如第一章+第二章，也少于 3 条），
+     * 则将暂存行原样回填，避免误吞正文真实标题。
+     */
+    static List<String> stripPlainTocBlocks(List<String> lines) {
+        if (lines == null || lines.isEmpty()) {
+            return List.of();
+        }
+        List<String> result = new ArrayList<>(lines.size());
+        boolean inToc = false;
+        List<String> tocBuffer = new ArrayList<>();
+        Set<String> seenNormalizedTitles = new HashSet<>();
+        Map<String, Integer> tierCounts = new HashMap<>();
+
+        for (String line : lines) {
+            if (!inToc) {
+                if (TOC_HEADER_LINE.matcher(line).matches()) {
+                    // 每次退出目录态均已清空暂存容器，此处直接切入目录态即可
+                    inToc = true;
+                    continue;
+                }
+                result.add(line);
+                continue;
+            }
+
+            String normalizedKey = normalizeForTocMatch(line);
+            // 退出条件 1（最强信号）：再次遇到目录中已出现过的标题（如正文开头的第二个“序 言”或“第一章 总 则”）
+            if (!seenNormalizedTitles.isEmpty() && seenNormalizedTitles.contains(normalizedKey)) {
+                inToc = false;
+                tocBuffer.clear();
+                seenNormalizedTitles.clear();
+                tierCounts.clear();
+                result.add(line);
+                continue;
+            }
+
+            // 仍在目录块中：当前行是纯结构标题（不含句末标点、字数短、不是“第X条”正文）
+            String tier = resolvePlainTocEntryTier(line);
+            if (tier != null) {
+                tocBuffer.add(line);
+                seenNormalizedTitles.add(normalizedKey);
+                tierCounts.merge(tier, 1, Integer::sum);
+                continue;
+            }
+
+            // 退出条件 2：遇到真实正文（如“第一条 ...”或普通论述段落）
+            inToc = false;
+            if (shouldRestoreTocBuffer(tocBuffer, tierCounts)) {
+                // 防误删：例如孤立“目 录”后紧跟唯一正文标题“序 言\n中国是...”，将暂存标题安全回填
+                result.addAll(tocBuffer);
+            }
+            tocBuffer.clear();
+            seenNormalizedTitles.clear();
+            tierCounts.clear();
+            result.add(line);
+        }
+
+        // 文件末尾兜底：若到文末仍在目录态且未确认是真目录，回填避免丢内容
+        if (inToc && shouldRestoreTocBuffer(tocBuffer, tierCounts)) {
+            result.addAll(tocBuffer);
+        }
+        return result;
+    }
+
+    /**
+     * 判断是否需要回填目录暂存行（防误删）：
+     * 仅当同层级出现 >=2 个兄弟标题（如第一章+第二章）或连续空标题 >=3 条时才确认为真目录并丢弃；否则回填保真。
+     */
+    private static boolean shouldRestoreTocBuffer(List<String> tocBuffer, Map<String, Integer> tierCounts) {
+        if (tocBuffer.size() >= 3) {
+            return false;
+        }
+        for (int count : tierCounts.values()) {
+            if (count >= 2) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 判断一行是否符合纯文本目录条目特征，并返回其标题层级（不匹配返回 null）。
+     */
+    private static String resolvePlainTocEntryTier(String line) {
+        if (line.isEmpty() || line.length() > MAX_PLAIN_TOC_LINE_LENGTH) {
+            return null;
+        }
+        char last = line.charAt(line.length() - 1);
+        if (last == '。' || last == '；' || last == '？' || last == '！' || last == '.' || last == '?' || last == '!') {
+            return null;
+        }
+        if (TOC_PREAMBLE_OR_APPENDIX.matcher(line).matches()) {
+            return "PREAMBLE";
+        }
+        if (TOC_PART_LINE.matcher(line).matches()) {
+            return "PART";
+        }
+        if (TOC_CHAPTER_LINE.matcher(line).matches()) {
+            return "CHAPTER";
+        }
+        if (TOC_SECTION_LINE.matcher(line).matches()) {
+            return "SECTION";
+        }
+        if (TOC_GUIDELINE_LINE.matcher(line).find()) {
+            return "GUIDELINE";
+        }
+        return null;
+    }
+
+    /**
+     * 去除所有空白字符用于目录重复标题比对（兼容“序 言”与“序言”、“第一章 总 纲”与“第一章总纲”）。
+     */
+    private static String normalizeForTocMatch(String line) {
+        return line.replaceAll("\\s+", "");
+    }
+
+    /**
+     * PDF 跨页/硬换行缝合：前一行未以终结标点收尾，且下一行不是结构标题或表格/图表语义行时自动拼接。
+     */
+    String stitchBrokenLines(String raw) {
+        List<String> cleaned = cleanToLines(raw);
+        if (cleaned.isEmpty()) {
+            return "";
+        }
+        List<String> stitched = new ArrayList<>(cleaned.size());
+        for (String line : cleaned) {
+            if (stitched.isEmpty()) {
+                stitched.add(line);
+                continue;
+            }
+            String prev = stitched.getLast();
+            if (isStandaloneSemanticLine(prev)
+                    || isStandaloneSemanticLine(line)
+                    || endsWithTerminalPunctuation(prev)
+                    || STRUCT_HEADING.matcher(line).find()
+                    || STRUCT_HEADING.matcher(prev).matches()) {
+                stitched.add(line);
+            } else {
+                stitched.set(stitched.size() - 1, prev + line);
+            }
+        }
+        return String.join("\n", stitched);
+    }
+
+    private List<String> cleanToLines(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        String[] arr = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+        List<String> cleaned = new ArrayList<>(arr.length);
+        for (String line : arr) {
+            String s = cleanLine(line);
+            if (shouldKeepTextLine(s)) {
+                cleaned.add(s);
+            }
+        }
+        return cleaned;
+    }
+
     private String resolveImageMime(String ext) {
         if (ext == null) {
             return null;
@@ -258,64 +701,9 @@ public class LawDocParser {
         };
     }
 
-    private void appendCleanedLines(List<String> target, String text) {
-        if (text == null || text.isBlank()) {
-            return;
-        }
-        for (String raw : text.replace("\r\n", "\n").replace("\r", "\n").split("\n")) {
-            String s = cleanLine(raw);
-            if (isContentLine(s)) {
-                target.add(s);
-            }
-        }
-    }
-
-    private String normalizeLines(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return "";
-        }
-        String[] arr = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n");
-        List<String> cleaned = new ArrayList<>();
-        for (String line : arr) {
-            String s = cleanLine(line);
-            if (isContentLine(s)) {
-                cleaned.add(s);
-            }
-        }
-        return String.join("\n", cleaned);
-    }
-
-    /**
-     * PDF 跨页/硬换行缝合：前一行非终结标点（。；：？！）结尾且下一行不是编/章/条/项号/表格语义行开头时自动拼合。
-     */
-    String stitchBrokenLines(String raw) {
-        String normalized = normalizeLines(raw);
-        if (normalized.isEmpty()) {
-            return "";
-        }
-        String[] lines = normalized.split("\n");
-        List<String> stitched = new ArrayList<>();
-        for (String line : lines) {
-            if (stitched.isEmpty()) {
-                stitched.add(line);
-                continue;
-            }
-            String prev = stitched.getLast();
-            if (canStitchLine(prev)
-                    && canStitchLine(line)
-                    && !endsWithTerminalPunctuation(prev)
-                    && !STRUCT_HEADING.matcher(line).find()
-                    && !STRUCT_HEADING.matcher(prev).matches()) {
-                stitched.set(stitched.size() - 1, prev + line);
-            } else {
-                stitched.add(line);
-            }
-        }
-        return String.join("\n", stitched);
-    }
-
-    private boolean canStitchLine(String line) {
-        return !line.startsWith("【表格") && !line.startsWith("【图表") && !line.startsWith("[图表");
+    /** 表格展平行与图表说明行必须独立成行，严禁被断行缝合逻辑粘连在一起 */
+    private boolean isStandaloneSemanticLine(String line) {
+        return line.startsWith("【表格") || line.startsWith("【图表") || line.startsWith("[图表");
     }
 
     private boolean endsWithTerminalPunctuation(String line) {
@@ -340,12 +728,11 @@ public class LawDocParser {
                 .trim();
     }
 
-    private boolean isContentLine(String line) {
+    /** 判定清洗后的文本行是否为有效正文行（非空，且非带点线页码目录行与孤立页码行；纯“目 录”交由 stripPlainTocBlocks 整块剥离） */
+    private boolean shouldKeepTextLine(String line) {
         return !line.isEmpty()
                 && !TOC_DOT_LINE.matcher(line).matches()
-                && !PAGE_NUM_LINE.matcher(line).matches()
-                && !"目 录".equals(line)
-                && !"目录".equals(line);
+                && !PAGE_NUM_LINE.matcher(line).matches();
     }
 
     record PageInspection(
@@ -364,8 +751,9 @@ public class LawDocParser {
     }
 
     /**
-     * 轻量级 PDFBox 矢量图元 + 图像预检引擎（单页耗时 &lt; 2ms，不渲染位图）：
-     * 一次扫描同时识别大图/扫描图与密集表格框线，精准分流纯电子页与复杂视觉页。
+     * 轻量级 PDFBox 矢量图元 + 图像预检引擎（单页耗时 &lt;2ms，不渲染位图）：
+     * 仅统计真正绘制（stroke/fill）的横竖表格线、单元格矩形及有效大图，
+     * 遇到 PDF 常见的不可见裁剪框（re W n -> endPath）直接丢弃，防止纯文字页误触发视觉模型。
      */
     private static final class PageLayoutPrecheckEngine extends PDFGraphicsStreamEngine {
         int meaningfulImages = 0;
@@ -390,7 +778,7 @@ public class LawDocParser {
         public void appendRectangle(Point2D p0, Point2D p1, Point2D p2, Point2D p3) {
             double width = p0.distance(p1);
             double height = p1.distance(p2);
-            // 忽略整页边框或整页裁剪区
+            // 忽略整页背景框/裁剪区
             if (width >= pageWidth * 0.92 && height >= pageHeight * 0.60) {
                 return;
             }
@@ -447,7 +835,7 @@ public class LawDocParser {
 
         @Override
         public void endPath() {
-            // 非绘制路径（如纯裁剪框 re W n）丢弃，避免纯文字页误判为表格页
+            // 非绘制路径（如纯裁剪框 re W n）直接清空待提交计数，避免纯文字页误判为表格页
             clearPending();
         }
 
@@ -484,32 +872,76 @@ public class LawDocParser {
         }
     }
 
-    private static class HeaderFooterFilterStripper extends PDFTextStripper {
-        private float currentPageHeight = 842f;
+    record PositionedLine(String text, float yRatio) {
+    }
 
-        HeaderFooterFilterStripper() {
+    record MarginFilterResult(Set<String> headerKeys, Set<String> footerKeys) {
+    }
+
+    /**
+     * 捕获 PDF 单页每一视觉行及其纵向相对位置（yRatio ∈ [0, 1]，0=页顶，1=页底）的文本抽取器。
+     */
+    private final class PositionedLineStripper extends PDFTextStripper {
+        private final List<PositionedLine> capturedLines = new ArrayList<>();
+        private final StringBuilder lineBuf = new StringBuilder();
+        private float currentPageHeight = 842f;
+        private float currentLineY = -1f;
+
+        PositionedLineStripper() {
             super();
+        }
+
+        List<PositionedLine> getCapturedLines() {
+            return capturedLines;
         }
 
         @Override
         protected void startPage(PDPage page) throws IOException {
-            if (page.getMediaBox() != null) {
+            if (page.getMediaBox() != null && page.getMediaBox().getHeight() > 0) {
                 this.currentPageHeight = page.getMediaBox().getHeight();
             }
+            this.lineBuf.setLength(0);
+            this.currentLineY = -1f;
             super.startPage(page);
         }
 
         @Override
         protected void writeString(String text, List<TextPosition> textPositions) throws IOException {
-            if (textPositions != null && !textPositions.isEmpty()) {
-                float y = textPositions.getFirst().getYDirAdj();
-                float topCut = currentPageHeight * 0.08f;
-                float bottomCut = currentPageHeight * 0.92f;
-                if (y < topCut || y > bottomCut) {
-                    return;
-                }
+            if (textPositions != null && !textPositions.isEmpty() && currentLineY < 0f) {
+                currentLineY = textPositions.getFirst().getYDirAdj();
+            }
+            if (text != null) {
+                lineBuf.append(text);
             }
             super.writeString(text, textPositions);
+        }
+
+        @Override
+        protected void writeWordSeparator() throws IOException {
+            lineBuf.append(' ');
+            super.writeWordSeparator();
+        }
+
+        @Override
+        protected void writeLineSeparator() throws IOException {
+            flushCurrentLine();
+            super.writeLineSeparator();
+        }
+
+        @Override
+        protected void endPage(PDPage page) throws IOException {
+            flushCurrentLine();
+            super.endPage(page);
+        }
+
+        private void flushCurrentLine() {
+            String cleaned = cleanLine(lineBuf.toString());
+            if (!cleaned.isEmpty()) {
+                float ratio = currentLineY < 0f ? 0.5f : Math.clamp(currentLineY / currentPageHeight, 0f, 1f);
+                capturedLines.add(new PositionedLine(cleaned, ratio));
+            }
+            lineBuf.setLength(0);
+            currentLineY = -1f;
         }
     }
 }

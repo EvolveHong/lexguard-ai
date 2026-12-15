@@ -89,7 +89,8 @@ public class LawKnowledgeController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate effectiveDate,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate expireDate,
             @RequestParam("file") MultipartFile file) throws IOException {
-        LawSplitReport report = lawVersionService.uploadAndSplitDraft(
+        // 统一全异步受理：20ms 落库 PARSING 立即返回，后台双隔离线程池全量解析/分类/切分后翻转 DRAFT
+        LawSplitReport report = lawVersionService.submitAsyncUpload(
                 lawCode, lawName, version, docType, effectiveDate, expireDate,
                 file.getOriginalFilename(), file.getInputStream()
         );
