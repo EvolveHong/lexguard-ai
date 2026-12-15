@@ -206,14 +206,7 @@ public class LawHybridSearchService {
                         })),
                 LawChildChunk.class);
 
-        Map<String, Integer> rankMap = new LinkedHashMap<>();
-        int rank = 1;
-        for (Hit<LawChildChunk> hit : resp.hits().hits()) {
-            if (hit.source() != null && hit.source().getParentId() != null) {
-                rankMap.putIfAbsent(hit.source().getParentId(), rank++);
-            }
-        }
-        return rankMap;
+        return extractDedupedParentRanks(resp.hits().hits());
     }
 
     private Map<String, Integer> recallKnn(List<Float> queryVec, List<Query> filters) throws IOException {
@@ -230,11 +223,18 @@ public class LawHybridSearchService {
                         ),
                 LawChildChunk.class);
 
+        return extractDedupedParentRanks(resp.hits().hits());
+    }
+
+    private Map<String, Integer> extractDedupedParentRanks(List<Hit<LawChildChunk>> hits) {
         Map<String, Integer> rankMap = new LinkedHashMap<>();
         int rank = 1;
-        for (Hit<LawChildChunk> hit : resp.hits().hits()) {
+        for (Hit<LawChildChunk> hit : hits) {
             if (hit.source() != null && hit.source().getParentId() != null) {
-                rankMap.putIfAbsent(hit.source().getParentId(), rank++);
+                String parentId = hit.source().getParentId();
+                if (!rankMap.containsKey(parentId)) {
+                    rankMap.put(parentId, rank++);
+                }
             }
         }
         return rankMap;
