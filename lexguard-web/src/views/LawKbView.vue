@@ -14,8 +14,16 @@ const lawForm = reactive({
   lawCode: 'LAW_ZAGL_CF',
   lawName: '中华人民共和国治安管理处罚法',
   version: '2026_v3',
+  docType: 'AUTO',
   effectiveDate: '2026-07-01'
 });
+
+const docTypeLabels = {
+  STATUTE: '成文法',
+  INTERPRETATION: '司法解释',
+  GUIDELINE: '执法指引/红头通知',
+  CASE: '判决书/指导案例'
+};
 
 const lawSearch = reactive({
   query: '帮别人提供场地打牌抽水怎么罚？',
@@ -147,10 +155,17 @@ async function uploadLawFile() {
     fd.append('lawCode', lawForm.lawCode);
     fd.append('lawName', lawForm.lawName);
     fd.append('version', lawForm.version);
+    fd.append('docType', lawForm.docType);
     fd.append('effectiveDate', lawForm.effectiveDate);
     fd.append('file', file);
     const data = await apiJson('/api/law/upload', { method: 'POST', body: fd });
-    lawUploadMsg.value = `切片落 DRAFT 成功：docId=${data.docId}，切出 ${data.articleCount} 条父块 / ${data.childCount} 个子块，失真率 ${data.charLossRate}%`;
+    const typeLabel = docTypeLabels[data.docType] || data.docType;
+    const clsHint = data.classificationSource === 'AI_AUTO'
+      ? `AI自动识别：${data.classificationReason}`
+      : (data.classificationSource === 'RULE_FALLBACK'
+        ? `规则指纹兜底：${data.classificationReason}`
+        : '手动指定');
+    lawUploadMsg.value = `切片落 DRAFT 成功：docId=${data.docId}，策略【${typeLabel}（${clsHint}）】，切出 ${data.articleCount} 条父块 / ${data.childCount} 个子块，失真率 ${data.charLossRate}%`;
     await loadLawDocs();
     await inspectLawChunks(data.docId);
   } catch (err) {
@@ -247,6 +262,13 @@ onMounted(loadLawDocs);
           <input class="input" type="date" v-model="lawForm.effectiveDate" />
         </div>
         <div class="toolbar">
+          <select class="select" v-model="lawForm.docType" style="width:190px;">
+            <option value="AUTO">AI 自动识别（推荐）</option>
+            <option value="STATUTE">成文法 (编/章/条/款)</option>
+            <option value="INTERPRETATION">司法解释 (条款/公文)</option>
+            <option value="GUIDELINE">执法指引/红头通知</option>
+            <option value="CASE">判决书/指导案例</option>
+          </select>
           <input type="file" ref="lawFileInput" accept=".txt,.md,.docx,.pdf" />
           <button class="btn btn-primary" :disabled="lawBusy" @click="uploadLawFile">上传切片落 DRAFT</button>
         </div>
@@ -267,6 +289,7 @@ onMounted(loadLawDocs);
               <td>{{ d.id }}</td>
               <td>
                 <strong>{{ d.lawName }}</strong>
+                <span class="badge badge-blue" style="margin-left:6px;">{{ docTypeLabels[d.docType] || d.docType }}</span>
                 <div class="mono muted">{{ d.lawCode }} · {{ d.version }} · {{ d.effectiveDate }} ~ {{ d.expireDate }}</div>
               </td>
               <td>

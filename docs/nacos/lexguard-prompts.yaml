@@ -91,6 +91,24 @@ prompts:
       [民警当前提问]
       {{rawQuery}}
 
+  RAG_DOC_TYPE_CLASSIFY:
+    version: "v1.0"
+    content: |
+      你是公安法制知识库文档结构路由专家。请综合[文档元信息]、[全文结构统计指纹]与[首/中/尾分层采样片段]，判定该文档最适合的切分策略类型（四选一）：
+      - STATUTE：国家法律、行政法规、地方性法规、部门规章等成文法典（以“第一条、第二条…”为正文主体结构，可包含序言/前言/编/章/节/附则）；
+      - INTERPRETATION：最高法/最高检司法解释、联发司法解释性文件、批复或答复（既可能是逐条体例，也可能是公文问答体例）；
+      - GUIDELINE：公安部/省厅/市局执法指引、裁量基准、红头通知、办法意见、会议纪要等（以“一、/（一）/1.”章节或表格为主体，即使正文引用了若干法条也归此类）；
+      - CASE：法院判决书、裁定书、指导案例、行政处罚决定书、案情纪要等个案文书（含当事人、经审理查明、本院认为、判决如下、裁判要点等结构，即使正文引用了法条也归此类）。
+      仅输出合法纯 JSON，不要附加任何解释或 Markdown 标记：
+      {"docType":"STATUTE|INTERPRETATION|GUIDELINE|CASE","reason":"不超过40字的判定依据"}
+
+      [文档元信息]
+      名称：{{lawName}} | 文件名：{{filename}}
+      [全文结构统计指纹]
+      {{structuralFingerprint}}
+      [分层采样正文]
+      {{sampledExcerpts}}
+
   QA_SYSTEM_PROMPT:
     version: "v1.0"
     content: |

@@ -14,6 +14,7 @@ import com.lexguard.rag.entity.LawParentEntity;
 import com.lexguard.common.model.LexGuardConstants;
 import com.lexguard.common.util.PiiMaskUtil;
 import com.lexguard.rag.client.BailianEmbeddingClient;
+import com.lexguard.rag.client.LawDocTypeClassifier;
 import com.lexguard.rag.mapper.LawDocMapper;
 import com.lexguard.rag.mapper.LawParentMapper;
 import com.lexguard.rag.model.LawChildChunk;
@@ -51,6 +52,7 @@ public class LawVersionService {
     private final LawDocMapper lawDocMapper;
     private final LawParentMapper lawParentMapper;
     private final LawDocParser lawDocParser;
+    private final LawDocTypeClassifier docTypeClassifier;
     private final LawParentChildSplitter splitter;
     private final BailianEmbeddingClient embeddingClient;
     private final ElasticsearchClient esClient;
@@ -72,9 +74,23 @@ public class LawVersionService {
             throw new BizException("上传的法律文档解析后正文为空");
         }
 
+        String effectiveDocType = docType;
+        String classificationSource = LawDocTypeClassifier.SOURCE_MANUAL;
+        String classificationReason = "管理员手动指定文档类型";
+        if (docType == null || docType.isBlank() || LawDocTypeClassifier.MODE_AUTO.equalsIgnoreCase(docType.trim())) {
+            LawDocTypeClassifier.ClassificationResult cls = docTypeClassifier.classify(lawName, filename, cleanText);
+            effectiveDocType = cls.docType();
+            classificationSource = cls.source();
+            classificationReason = cls.reason();
+            log.info("Auto-classified law doc {}@{} ({}) -> {} [{}]: {}",
+                    lawCode, version, filename, effectiveDocType, classificationSource, classificationReason);
+        }
+
         LawSplitReport report = splitter.split(
-                lawCode, lawName, version, docType, eff.toString(), exp.toString(), cleanText
+                lawCode, lawName, version, effectiveDocType, eff.toString(), exp.toString(), cleanText
         );
+        report.setClassificationSource(classificationSource);
+        report.setClassificationReason(classificationReason);
 
         // 若同 lawCode + version 已有未发布草稿，覆盖重写
         LawDocEntity existing = lawDocMapper.selectOne(new LambdaQueryWrapper<LawDocEntity>()
@@ -440,19 +456,18 @@ public class LawVersionService {
         }
         String cleanNo = articleNo.trim();
         String cleanBody = fullText.trim();
-        double seq = (articleSeq != null && articleSeq > 0)
-                ? articleSeq
-                : LawParentChildSplitter.parseArticleNoLabel(cleanNo);
-        if (seq <= 0) {
-            List<LawParentEntity> existing = previewParents(docId);
-            seq = existing.isEmpty() ? 1.0 : existing.getLast().getArticleSeq() + 1.0;
-        }
-
         if (parentId != null && !parentId.isBlank()) {
             LawParentEntity existing = lawParentMapper.selectById(parentId);
             if (existing == null || !doc.getLawCode().equals(existing.getLawCode())
                     || !doc.getVersion().equals(existing.getVersion())) {
                 throw new BizException(404, "未找到草稿父条文 parentId=" + parentId);
+            }
+            double seq;
+            if (articleSeq != null && articleSeq >= 0) {
+                seq = articleSeq;
+            } else {
+                double parsed = LawParentChildSplitter.parseArticleNoLabel(cleanNo);
+                seq = parsed > 0 ? parsed : existing.getArticleSeq();
             }
             existing.setChapterTitle(chapterTitle == null ? "" : chapterTitle.trim());
             existing.setArticleNo(cleanNo);
@@ -461,6 +476,13 @@ public class LawVersionService {
             existing.setArticleHash(PiiMaskUtil.md5Hex(cleanBody));
             lawParentMapper.updateById(existing);
         } else {
+            double seq = (articleSeq != null && articleSeq >= 0)
+                    ? articleSeq
+                    : LawParentChildSplitter.parseArticleNoLabel(cleanNo);
+            if (seq < 0) {
+                List<LawParentEntity> existing = previewParents(docId);
+                seq = existing.isEmpty() ? 1.0 : existing.getLast().getArticleSeq() + 1.0;
+            }
             String seqKey = (seq == Math.floor(seq))
                     ? String.valueOf((int) seq)
                     : String.valueOf(seq).replace('.', '_');
@@ -563,9 +585,13 @@ public class LawVersionService {
                 .eq(LawParentEntity::getLawCode, doc.getLawCode())
                 .eq(LawParentEntity::getVersion, doc.getVersion())
                 .orderByAsc(LawParentEntity::getArticleSeq));
-        List<String> missing = LawParentChildSplitter.auditMissingArticleSeqs(
-                parents.stream().map(LawParentEntity::getArticleSeq).toList()
-        );
+        boolean statuteAudit = LawParentChildSplitter.TYPE_STATUTE.equals(doc.getDocType())
+                || (LawParentChildSplitter.TYPE_INTERPRETATION.equals(doc.getDocType())
+                && parents.stream().anyMatch(p -> LawParentChildSplitter.parseArticleNoLabel(p.getArticleNo()) > 0));
+        List<String> missing = statuteAudit
+                ? LawParentChildSplitter.auditMissingArticleSeqs(
+                parents.stream().map(LawParentEntity::getArticleSeq).toList())
+                : List.of();
         doc.setArticleCount(parents.size());
         doc.setAuditMissingNos(String.join(",", missing));
         lawDocMapper.updateById(doc);

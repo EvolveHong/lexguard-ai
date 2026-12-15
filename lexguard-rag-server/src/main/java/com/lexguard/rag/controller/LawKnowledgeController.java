@@ -85,7 +85,7 @@ public class LawKnowledgeController {
             @RequestParam String lawCode,
             @RequestParam String lawName,
             @RequestParam String version,
-            @RequestParam(defaultValue = "STATUTE") String docType,
+            @RequestParam(defaultValue = "AUTO") String docType,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate effectiveDate,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate expireDate,
             @RequestParam("file") MultipartFile file) throws IOException {

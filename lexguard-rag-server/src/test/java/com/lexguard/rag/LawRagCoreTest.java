@@ -1,7 +1,9 @@
 package com.lexguard.rag;
 
 import com.lexguard.rag.client.BailianQueryRewriteClient;
+import com.lexguard.rag.client.LawDocTypeClassifier;
 import com.lexguard.rag.model.LawCitationVerifyResult;
+import com.lexguard.rag.model.LawParentChunk;
 import com.lexguard.rag.model.LawSearchHit;
 import com.lexguard.rag.model.LawSplitReport;
 import com.lexguard.rag.service.LawCitationVerifier;
@@ -156,5 +158,182 @@ class LawRagCoreTest {
                 .doesNotContain("第303条");
         assertThat(BailianQueryRewriteClient.sanitizeArticleGuess("治安管理处罚法第八十二条赌博处罚", true))
                 .contains("第八十二条");
+    }
+
+    @Test
+    void constitutionPreambleShouldBePreservedWithZeroLossAndParagraphChildren() {
+        String constitutionSample = """
+                中华人民共和国宪法
+                （1982年12月4日第五届全国人民代表大会第五次会议通过，2018年3月11日第五次修正）
+                目  录
+                序  言
+                中国是世界上历史最悠久的国家之一。中国各族人民共同创造了光辉灿烂的文化，具有光荣的革命传统。
+                本宪法以法律的形式确认了中国各族人民奋斗的成果，规定了国家的根本制度和根本任务，是国家的根本法，具有最高的法律效力。全国各族人民、一切国家机关和武装力量、各政党和各社会团体、各企业事业组织，都必须以宪法为根本的活动准则，并且负有维护宪法尊严、保证宪法实施的职责。
+                中华人民共和国成立以后，我国社会逐步实现了由新民主主义到社会主义的过渡。生产资料私有制的社会主义改造已经完成，人剥削人的制度已经消灭，社会主义制度已经确立。
+                第一章 总  纲
+                第一条 中华人民共和国是工人阶级领导的、以工农联盟为基础的人民民主专政的社会主义国家。
+                第二条 中华人民共和国的一切权力属于人民。
+                """;
+
+        LawSplitReport r = splitter.split(
+                "LAW_XF", "中华人民共和国宪法", "2018_v1", "STATUTE",
+                "2018-03-11", "9999-12-31", constitutionSample
+        );
+
+        // 应切出 3 个父块：序言(seq=0) + 第一条 + 第二条，0 漏条，失真率 0%
+        assertThat(r.getDocType()).isEqualTo("STATUTE");
+        assertThat(r.getArticleCount()).isEqualTo(3);
+        assertThat(r.getMissingArticleNos()).isEmpty();
+        assertThat(r.getCharLossRate()).isEqualTo(0.0);
+        assertThat(r.getParents().getFirst().getArticleNo()).isEqualTo("序言");
+        assertThat(r.getParents().getFirst().getArticleSeq()).isEqualTo(0.0);
+        assertThat(r.getParents().getFirst().getFullText()).contains("具有最高的法律效力");
+        // 序言子块按自然段拆，不胡乱套用立法“第1款”标签
+        assertThat(r.getChildren().getFirst().getText())
+                .startsWith("《中华人民共和国宪法》序言 ")
+                .doesNotContain("第1款");
+    }
+
+    @Test
+    void caseAndGuidelineShouldNeverBeHijackedByQuotedLawArticles() {
+        String judgment = """
+                杭州市某区人民法院刑事判决书
+                被告人张某，男，1990年出生，因涉嫌开设赌场罪于2026年7月被逮捕。
+                经审理查明：2026年7月15日，被告人张某在城东棋牌室以营利为目的组织赌博并抽水3万余元。
+                本院认为：被告人张某的行为已构成开设赌场罪。相关法律规定如下：
+                第三百零三条 以营利为目的，聚众赌博或者以赌博为业的，处三年以下有期徒刑、拘役或者管制，并处罚金。
+                判决如下：被告人张某犯开设赌场罪，判处有期徒刑一年，并处罚金人民币二万元。
+                """;
+
+        LawSplitReport caseReport = splitter.split(
+                "CASE_001", "张某开设赌场案判决书", "2026_v1", "CASE",
+                "2026-08-01", "9999-12-31", judgment
+        );
+        // 绝不能被正文引用的“第三百零三条”劫持成成文法！
+        assertThat(caseReport.getDocType()).isEqualTo("CASE");
+        assertThat(caseReport.getMissingArticleNos()).isEmpty();
+        assertThat(caseReport.getParents().stream().map(LawParentChunk::getArticleNo).toList())
+                .contains("被告人", "经审理查明", "本院认为", "判决如下")
+                .doesNotContain("第三百零三条");
+        assertThat(caseReport.getCharLossRate()).isEqualTo(0.0);
+
+        String guideline = """
+                省公安厅关于办理赌博违法案件裁量指导意见
+                一、赌资较大的认定标准
+                本省行政区域内参与赌博人均赌资500元以上或者现场收缴赌资2000元以上的，属于赌资较大。
+                二、引用法律条款注意事项
+                第八十二条 以营利为目的，为赌博提供条件的，处五日以下拘留或者一千元以下罚款。
+                """;
+        LawSplitReport guideReport = splitter.split(
+                "GUIDE_001", "赌博裁量指导意见", "2026_v1", "GUIDELINE",
+                "2026-01-01", "9999-12-31", guideline
+        );
+        assertThat(guideReport.getDocType()).isEqualTo("GUIDELINE");
+        assertThat(guideReport.getMissingArticleNos()).isEmpty();
+        assertThat(guideReport.getParents().stream().map(LawParentChunk::getArticleNo).toList())
+                .doesNotContain("第八十二条");
+    }
+
+    @Test
+    void interpretationShouldRouteBetweenStatuteAndGuidelineByCoverage() {
+        String replyInterpretation = """
+                最高人民法院关于网络赌博定性问题的批复
+                一、关于网络抽头渔利的定性
+                利用微信群组织打牌抽水的，应当认定为开设赌场。引述原法条如下：
+                第三百零三条 以营利为目的，聚众赌博或者以赌博为业的，处三年以下有期徒刑。
+                二、关于从犯认定标准
+                在群内仅负责发包记账且获利较少的，可依法从轻或者减轻处罚。
+                """;
+        LawSplitReport replyReport = splitter.split(
+                "INT_REPLY", "网络赌博定性批复", "2026_v1", "INTERPRETATION",
+                "2026-01-01", "9999-12-31", replyInterpretation
+        );
+        // 仅偶发引用 1 条法条，必须走公文标题树而非成文法
+        assertThat(replyReport.getDocType()).isEqualTo("INTERPRETATION");
+        assertThat(replyReport.getParents().stream().map(LawParentChunk::getArticleNo).toList())
+                .doesNotContain("第三百零三条");
+    }
+
+    @Test
+    void stratifiedSamplingShouldCaptureHeadMiddleAndTailBeyondLongPreamble() {
+        String shortDoc = "第一章 总则\n第一条 本法适用于短期测试。";
+        String shortSample = LawDocTypeClassifier.buildStratifiedSample(shortDoc);
+        assertThat(shortSample).contains("【全文").contains("第一条 本法适用于短期测试。");
+
+        // 构造类似《宪法》的超长序言（~2200字）+ 中间法条 + 末尾附则，验证首中尾抽样绕过序言直击正文
+        StringBuilder longStatute = new StringBuilder();
+        longStatute.append("中华人民共和国示例根本法\n序言\n");
+        for (int i = 1; i <= 55; i++) {
+            longStatute.append("序言历史论述第").append(i).append("段：国家坚持法治建设与宪法最高法律效力原则，推进依法行政与社会治理现代化。\n");
+        }
+        longStatute.append("第一章 总纲\n");
+        for (int i = 1; i <= 45; i++) {
+            longStatute.append("第").append(i).append("条 国家保护公民合法权益与公共秩序，严格规范行政处罚与刑事司法衔接程序，条文序号")
+                    .append(i).append("。\n");
+        }
+        longStatute.append("附则\n本法自2026年1月1日起施行。");
+
+        String sample = LawDocTypeClassifier.buildStratifiedSample(longStatute.toString());
+        assertThat(sample).contains("【首段").contains("【中段").contains("【尾段");
+        assertThat(sample).contains("中华人民共和国示例根本法");
+        assertThat(sample).contains("附则").contains("自2026年1月1日起施行");
+        // 中段应落在法条主体区域（而非全部被 2200 字序言占据）
+        String middleSection = sample.substring(sample.indexOf("【中段"), sample.indexOf("【尾段"));
+        assertThat(middleSection).containsPattern("第\\d+条");
+        // 控制在合理 Token 预算内（~2300 字 + 分段标签）
+        assertThat(sample.length()).isLessThan(2800);
+    }
+
+    @Test
+    void fingerprintAndHeuristicFallbackShouldAccuratelyRouteAllFourDocTypes() {
+        // 1. 长序言成文法 -> STATUTE
+        String statuteText = "中华人民共和国宪法\n序言\n" + "序言段落内容。\n".repeat(40)
+                + "第一章 总纲\n第一条 国体。\n第二条 权力属于人民。\n第三条 民主集中制。\n附则\n本法自公布之日起施行。";
+        LawDocTypeClassifier.StructuralFingerprint sf1 = LawDocTypeClassifier.extractFingerprint(statuteText);
+        assertThat(sf1.articleLineCount()).isEqualTo(3);
+        assertThat(sf1.hasFirstArticle()).isTrue();
+        assertThat(sf1.hasStatuteEndingClause()).isTrue();
+        assertThat(LawDocTypeClassifier.heuristicFallback("中华人民共和国宪法", "constitution.docx", sf1, "测试").docType())
+                .isEqualTo("STATUTE");
+
+        // 2. 判决书（哪怕正文引用了法条）-> CASE
+        String caseText = """
+                杭州市某区人民法院刑事判决书
+                被告人张某，男，1990年出生。
+                经审理查明：被告人张某组织赌博抽水获利。
+                本院认为：构成开设赌场罪，相关法条如下：
+                第三百零三条 以营利为目的，聚众赌博的，处三年以下有期徒刑。
+                判决如下：判处有期徒刑一年。
+                审判长 王某
+                """;
+        LawDocTypeClassifier.StructuralFingerprint sf2 = LawDocTypeClassifier.extractFingerprint(caseText);
+        assertThat(sf2.caseAnchorCount()).isGreaterThanOrEqualTo(4);
+        assertThat(LawDocTypeClassifier.heuristicFallback("张某案判决书", "case.pdf", sf2, "测试").docType())
+                .isEqualTo("CASE");
+
+        // 3. 省厅红头裁量基准（含引用法条）-> GUIDELINE
+        String guideText = """
+                省公安厅关于办理赌博案件行政处罚裁量基准的通知
+                一、赌资较大标准
+                人均赌资500元以上属于赌资较大。
+                二、引用条款说明
+                第八十二条 为赌博提供条件的，处五日以下拘留或者一千元以下罚款。
+                三、执行要求
+                各地公安机关严格遵照执行。
+                """;
+        LawDocTypeClassifier.StructuralFingerprint sf3 = LawDocTypeClassifier.extractFingerprint(guideText);
+        assertThat(sf3.guidelineHeadingCount()).isGreaterThanOrEqualTo(3);
+        assertThat(LawDocTypeClassifier.heuristicFallback("赌博裁量基准通知", "notice.docx", sf3, "测试").docType())
+                .isEqualTo("GUIDELINE");
+
+        // 4. 最高法司法解释 -> INTERPRETATION
+        String interpText = """
+                最高人民法院关于办理赌博刑事案件具体应用法律若干问题的解释
+                第一条 以营利为目的，组织三人以上赌博抽头渔利累计五千元以上的，属于聚众赌博。
+                第二条 在计算机网络上建立赌博网站的，属于开设赌场。
+                """;
+        LawDocTypeClassifier.StructuralFingerprint sf4 = LawDocTypeClassifier.extractFingerprint(interpText);
+        assertThat(LawDocTypeClassifier.heuristicFallback("最高人民法院关于办理赌博刑事案件的解释", "interp.docx", sf4, "测试").docType())
+                .isEqualTo("INTERPRETATION");
     }
 }
