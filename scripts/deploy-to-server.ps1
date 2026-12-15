@@ -11,6 +11,7 @@
 param(
     [string]$ServerHost = "<your-server-ip>",
     [string]$ServerUser = "root",
+    [string]$Domain = "www.example.com",
     [switch]$FrontendOnly,
     [switch]$BackendOnly,
     [switch]$ConfigOnly,
@@ -158,6 +159,9 @@ $ncArg  = if ($doNacos) { "1" } else { "0" }
 $remoteDeploy = @'
 set -euo pipefail
 SERVER_IP="__SERVER_IP__"
+DOMAIN="__DOMAIN__"
+APEX_DOMAIN="${DOMAIN#www.}"
+CORS_ORIGINS="https://${DOMAIN},https://${APEX_DOMAIN},http://${DOMAIN},http://${APEX_DOMAIN},http://${SERVER_IP},http://127.0.0.1:5173,http://localhost:5173"
 MODULES="__MODULES__"
 DO_FE="__DO_FE__"
 DO_NACOS="__DO_NACOS__"
@@ -171,14 +175,14 @@ mkdir -p "${STAGE}" "${LOG_DIR}"
 tar -xzf /tmp/lexguard-update.tar.gz -C "${STAGE}"
 rm -f /tmp/lexguard-update.tar.gz
 
-# 1. 热推送 Nacos 配置（自动保留公网 IP CORS）
+# 1. 热推送 Nacos 配置（自动保留双域名 HTTPS/HTTP + 公网 IP CORS）
 if [[ "${DO_NACOS}" == "1" && -d "${STAGE}/nacos" ]]; then
   echo "  -> 热推送 Nacos 配置（命名空间 lexguard / LEXGUARD_GROUP）..."
   mkdir -p "${APP_DIR}/docs/nacos"
   cp -a "${STAGE}/nacos/." "${APP_DIR}/docs/nacos/"
   for f in "${APP_DIR}/docs/nacos/"*.yaml; do
     data_id=$(basename "$f")
-    sed -i "s|http://127.0.0.1:5173,http://localhost:5173|http://${SERVER_IP},http://127.0.0.1:5173,http://localhost:5173|g" "$f"
+    sed -i "s|http://127.0.0.1:5173,http://localhost:5173|${CORS_ORIGINS}|g" "$f"
     res=$(curl -sf -X POST "http://127.0.0.1:8848/nacos/v1/cs/configs" \
       --data-urlencode "tenant=lexguard" \
       --data-urlencode "dataId=${data_id}" \
@@ -274,7 +278,7 @@ echo "=== 服务器当前内存概览 ==="
 free -h
 '@
 
-$remoteDeploy = $remoteDeploy.Replace("__SERVER_IP__", $ServerHost).Replace("__MODULES__", $modArg).Replace("__DO_FE__", $feArg).Replace("__DO_NACOS__", $ncArg)
+$remoteDeploy = $remoteDeploy.Replace("__SERVER_IP__", $ServerHost).Replace("__DOMAIN__", $Domain).Replace("__MODULES__", $modArg).Replace("__DO_FE__", $feArg).Replace("__DO_NACOS__", $ncArg)
 $remoteDeploy | & ssh @sshOpts $target "tr -d '\r' | bash -s"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "远端发版执行失败，请查看上方日志。"
@@ -283,5 +287,5 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Green
-Write-Host "  [5/5] 发版成功！线上地址：http://$ServerHost" -ForegroundColor Green
+Write-Host "  [5/5] 发版成功！线上地址：https://$Domain （IP 兜底：http://$ServerHost）" -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Green
