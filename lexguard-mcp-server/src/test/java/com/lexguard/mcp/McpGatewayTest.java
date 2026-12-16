@@ -61,20 +61,39 @@ class McpGatewayTest {
                 .rrfScore(0.032)
                 .rerankScore(0.71)
                 .build();
-        when(downstream.searchActiveLaws("为赌博提供条件", 5)).thenReturn(
+        when(downstream.searchActiveLaws("为赌博提供条件", 5, null, null)).thenReturn(
                 RagContractDtos.LawSearchTraceDto.builder()
                         .rawQuery("为赌博提供条件")
+                        .queryType("BYPASSED")
                         .rewrittenQuery("为赌博提供条件")
                         .results(List.of(hit))
                         .build()
         );
 
         PoliceMcpTools tools = new PoliceMcpTools(downstream);
-        Map<String, Object> res = tools.searchActiveLaws("为赌博提供条件");
+        Map<String, Object> res = tools.searchActiveLaws("为赌博提供条件", null, null);
         List<Map<String, Object>> laws = (List<Map<String, Object>>) res.get("laws");
         assertEquals(1, laws.size());
         assertEquals("第八十二条", laws.getFirst().get("articleNo"));
         assertFalse(laws.getFirst().containsKey("bm25Rank"));
         assertFalse(laws.getFirst().containsKey("rrfScore"));
+
+        // 验证 ARTICLE_LOOKUP 场景下 lawName / articleNo 透传给 8084 Self-Query，并将 filterNote 明确返回给 8081 大模型
+        when(downstream.searchActiveLaws("刑事诉讼法第二百九十二条", 5, "刑事诉讼法", "第二百九十二条")).thenReturn(
+                RagContractDtos.LawSearchTraceDto.builder()
+                        .rawQuery("刑事诉讼法第二百九十二条")
+                        .queryType("ARTICLE_LOOKUP")
+                        .targetLawName("刑事诉讼法")
+                        .targetArticleNo("第二百九十二条")
+                        .filterNote("知识库暂未收录《刑事诉讼法》现行有效条文")
+                        .rewrittenQuery("刑事诉讼法第二百九十二条")
+                        .results(List.of())
+                        .build()
+        );
+        Map<String, Object> lookupRes = tools.searchActiveLaws("刑事诉讼法第二百九十二条", "刑事诉讼法", "第二百九十二条");
+        assertEquals(0, lookupRes.get("totalHits"));
+        assertEquals("ARTICLE_LOOKUP", lookupRes.get("queryType"));
+        assertEquals("知识库暂未收录《刑事诉讼法》现行有效条文", lookupRes.get("filterNote"));
+        verify(downstream).searchActiveLaws("刑事诉讼法第二百九十二条", 5, "刑事诉讼法", "第二百九十二条");
     }
 }

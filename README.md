@@ -35,12 +35,21 @@
      cd lexguard-web
      npm run dev
      ```
-4. **一键更新云服务器（免密 SSH，基于本机 `~/.ssh/id_ed25519`）**：
+4. **一键更新 / 全量镜像同步 / 空白服务器从零建站（免密 SSH，基于本机 `~/.ssh/id_ed25519`）**：
    ```powershell
-   .\scripts\deploy-to-server.ps1                          # 全量更新（后端4服务 + 前端 + Nacos配置）
+   # 日常快速发版（仅同步代码/前端/Nacos配置，不动线上数据库与ES）
+   .\scripts\deploy-to-server.ps1                          # 后端4服务 + 前端 + Nacos配置
    .\scripts\deploy-to-server.ps1 -FrontendOnly            # 仅更新前端 Vue 3（~10秒，零后端停机）
    .\scripts\deploy-to-server.ps1 -BackendOnly -Modules ai # 仅编译并重启单个微服务（biz/rag/mcp/ai）
    .\scripts\deploy-to-server.ps1 -ConfigOnly              # 仅热推送 docs/nacos/*.yaml（~2秒，零重启）
+
+   # 本机 1:1 全量镜像覆写到现有线上服务器（代码 + 前端 + Nacos实时配置 + MySQL + ES含1024维向量 + Neo4j + 清Redis）
+   .\scripts\deploy-to-server.ps1 -SyncData                # 全量代码 + 全量数据镜像覆写
+   .\scripts\deploy-to-server.ps1 -DataOnly                # 仅镜像覆写数据 + Nacos实时配置并重启4服务
+
+   # 全新空白 Linux 服务器一键从零安装全部环境 + 5大中间件 + 全量本机镜像同步上线
+   .\scripts\bootstrap-fresh-server.ps1 -ServerHost <新服务器IP>
+   .\scripts\bootstrap-fresh-server.ps1 -ServerHost <新服务器IP> -Domain www.your-domain.com
    ```
 5. **打开工作台**：本地开发 [http://127.0.0.1:5173](http://127.0.0.1:5173) ｜ 云端演示 `http://<your-server-ip>`
 

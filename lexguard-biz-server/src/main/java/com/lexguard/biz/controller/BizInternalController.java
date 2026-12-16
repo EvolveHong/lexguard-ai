@@ -67,6 +67,11 @@ public class BizInternalController {
         return ApiResponse.ok();
     }
 
+    @GetMapping("/cases/search")
+    public ApiResponse<Map<String, Object>> searchCasesAbac(@RequestParam(required = false) String keyword) {
+        return ApiResponse.ok(inquestBizService.searchAuthorizedCasesWithAbac(keyword));
+    }
+
     @PostMapping("/notes/search")
     public ApiResponse<Map<String, Object>> searchNotesAbac(@RequestBody BizContractDtos.NoteSearchRequest req) {
         return ApiResponse.ok(noteEsService.searchCaseNotesWithAbac(req.getKeyword(), req.getCaseId()));

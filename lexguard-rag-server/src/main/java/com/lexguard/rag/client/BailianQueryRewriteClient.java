@@ -11,25 +11,29 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Pattern;
 
 /**
- * 基于 Spring AI 1.1 {@link ChatClient}（qwen-flash 关思考）的法律检索 Query Rewrite 客户端：
+ * 基于 Spring AI 1.1 {@link ChatClient}（qwen-flash 关思考，temperature=0.0）的法律检索意图分流与忠实改写客户端：
  * - 模板统一由 {@link PromptTemplateProvider}（Nacos lexguard-prompts.yaml）动态下发与热更新，代码中不硬编码 Prompt；
- * - 严禁自行猜测具体法条编号（防新法修订条号漂移污染 BM25），4.5s 超时自动降级回原始问题。
+ * - 显式做二选一意图分流（ARTICLE_LOOKUP 查条号严禁脑补内容 vs FACT_SEARCH 案情转法言法语严禁猜条号），
+ *   遵循“Prompt + Few-Shot 管软语义、代码只守硬红线”原则，不在 Java 侧用脆弱正则篡改改写结果；
+ * - 4.5s 超时、JSON 异常或公有云内容安全审核拦截时自动降级回原始问题（queryType=FALLBACK），绝不阻断主检索。
  */
 @Slf4j
 @Component
 public class BailianQueryRewriteClient {
 
+    public static final String QUERY_TYPE_ARTICLE_LOOKUP = "ARTICLE_LOOKUP";
+    public static final String QUERY_TYPE_FACT_SEARCH = "FACT_SEARCH";
+    public static final String QUERY_TYPE_FALLBACK = "FALLBACK";
+    public static final String QUERY_TYPE_BYPASSED = "BYPASSED";
+
     private static final String PROMPT_KEY = "RAG_QUERY_REWRITE";
     private static final long REWRITE_TIMEOUT_MS = 4500L;
-    private static final Pattern ARTICLE_NO_PATTERN = Pattern.compile(
-            "第[一二三四五六七八九十百千零〇0-9]+条(?:之[一二三四五六七八九十0-9]+)?"
-    );
 
     private final ChatClient chatClient;
     private final PromptTemplateProvider promptProvider;
@@ -46,15 +50,19 @@ public class BailianQueryRewriteClient {
         this.objectMapper = objectMapper;
     }
 
-    public record RewriteResult(String rewrittenQuery, List<String> keywords) {
+    public record RewriteResult(String queryType,
+                                String targetLawName,
+                                String targetArticleNo,
+                                String rewrittenQuery,
+                                List<String> keywords) {
     }
 
     public RewriteResult rewrite(String rawQuery, List<String> recentTurns) {
         if (rawQuery == null || rawQuery.isBlank()) {
-            return new RewriteResult("", List.of());
+            return new RewriteResult(QUERY_TYPE_FALLBACK, "", "", "", List.of());
         }
         if (props.getApiKey() == null || props.getApiKey().isBlank()) {
-            return new RewriteResult(rawQuery, List.of());
+            return new RewriteResult(QUERY_TYPE_FALLBACK, "", "", rawQuery, List.of());
         }
 
         String historyText = (recentTurns == null || recentTurns.isEmpty())
@@ -66,13 +74,13 @@ public class BailianQueryRewriteClient {
         ));
         if (prompt == null || prompt.isBlank()) {
             log.warn("Prompt template '{}' is empty, falling back to rawQuery.", PROMPT_KEY);
-            return new RewriteResult(rawQuery, List.of());
+            return new RewriteResult(QUERY_TYPE_FALLBACK, "", "", rawQuery, List.of());
         }
 
         OpenAiChatOptions options = OpenAiChatOptions.builder()
                 .model(props.getLightModel())
-                .temperature(0.1)
-                .maxTokens(200)
+                .temperature(0.0)
+                .maxTokens(240)
                 .extraBody(Map.of("enable_thinking", false))
                 .build();
 
@@ -86,39 +94,63 @@ public class BailianQueryRewriteClient {
 
         try {
             String content = future.get(REWRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            String cleaned = stripCodeFence(content);
-            JsonNode parsed = objectMapper.readTree(cleaned);
-            boolean userMentionedArticle = ARTICLE_NO_PATTERN.matcher(rawQuery).find();
-            String rewritten = sanitizeArticleGuess(parsed.path("rewrittenQuery").asText(rawQuery), userMentionedArticle);
-            List<String> keywords = new ArrayList<>();
-            if (parsed.has("keywords") && parsed.get("keywords").isArray()) {
-                for (JsonNode k : parsed.get("keywords")) {
-                    String kw = k.asText("").trim();
-                    if (kw.isEmpty()) {
-                        continue;
-                    }
-                    if (!userMentionedArticle && ARTICLE_NO_PATTERN.matcher(kw).find()) {
-                        continue;
-                    }
-                    keywords.add(kw);
-                }
-            }
-            return new RewriteResult(rewritten.isBlank() ? rawQuery : rewritten, keywords);
+            return parseResponse(rawQuery, content, objectMapper);
         } catch (Exception e) {
             future.cancel(true);
             log.warn("Query rewrite fallback to rawQuery due to: {}", e.getMessage());
-            return new RewriteResult(rawQuery, List.of());
+            return new RewriteResult(QUERY_TYPE_FALLBACK, "", "", rawQuery, List.of());
         }
     }
 
-    public static String sanitizeArticleGuess(String text, boolean userMentionedArticle) {
-        if (text == null || text.isBlank() || userMentionedArticle) {
-            return text == null ? "" : text.trim();
+    public static RewriteResult parseResponse(String rawQuery, String modelContent, ObjectMapper mapper) throws Exception {
+        String cleaned = stripCodeFence(modelContent);
+        JsonNode parsed = mapper.readTree(cleaned);
+        String queryType = normalizeQueryType(parsed.path("queryType").asText(""));
+        // 仅 ARTICLE_LOOKUP 允许提取结构化法名/条号用于范围过滤与精确直查，FACT_SEARCH 保持全库开放防漏跨法典条文
+        String targetLawName = QUERY_TYPE_ARTICLE_LOOKUP.equals(queryType)
+                ? stripBookQuotes(parsed.path("targetLawName").asText(""))
+                : "";
+        String targetArticleNo = QUERY_TYPE_ARTICLE_LOOKUP.equals(queryType)
+                ? parsed.path("targetArticleNo").asText("").trim()
+                : "";
+        String rewritten = parsed.path("rewrittenQuery").asText(rawQuery).trim();
+        List<String> keywords = new ArrayList<>();
+        if (parsed.has("keywords") && parsed.get("keywords").isArray()) {
+            for (JsonNode k : parsed.get("keywords")) {
+                String kw = k.asText("").trim();
+                if (!kw.isEmpty()) {
+                    keywords.add(kw);
+                }
+            }
         }
-        return ARTICLE_NO_PATTERN.matcher(text).replaceAll("").replaceAll("\\s{2,}", " ").trim();
+        return new RewriteResult(
+                queryType,
+                targetLawName,
+                targetArticleNo,
+                rewritten.isBlank() ? rawQuery : rewritten,
+                keywords
+        );
     }
 
-    private String stripCodeFence(String s) {
+    private static String stripBookQuotes(String name) {
+        if (name == null) {
+            return "";
+        }
+        return name.replace("《", "").replace("》", "").trim();
+    }
+
+    private static String normalizeQueryType(String rawType) {
+        if (rawType == null || rawType.isBlank()) {
+            return QUERY_TYPE_FACT_SEARCH;
+        }
+        String normalized = rawType.trim().toUpperCase(Locale.ROOT);
+        if (QUERY_TYPE_ARTICLE_LOOKUP.equals(normalized)) {
+            return QUERY_TYPE_ARTICLE_LOOKUP;
+        }
+        return QUERY_TYPE_FACT_SEARCH;
+    }
+
+    private static String stripCodeFence(String s) {
         if (s == null) {
             return "";
         }

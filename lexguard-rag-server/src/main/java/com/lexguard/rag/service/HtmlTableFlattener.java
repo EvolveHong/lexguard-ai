@@ -79,7 +79,15 @@ public final class HtmlTableFlattener {
             }
             grid.add(rowCells);
         }
-        return gridToNaturalLanguageLines(grid, 1);
+        int explicitHeaderRows = 0;
+        for (XWPFTableRow row : table.getRows()) {
+            if (row.isRepeatHeader()) {
+                explicitHeaderRows++;
+            } else {
+                break;
+            }
+        }
+        return gridToNaturalLanguageLines(grid, explicitHeaderRows > 0 ? explicitHeaderRows : 1);
     }
 
     /**

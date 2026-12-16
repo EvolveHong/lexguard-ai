@@ -27,16 +27,31 @@ public class PoliceMcpTools {
 
     private final McpDownstreamClient downstreamClient;
 
+    @Tool(name = "searchCases",
+            description = "按案件名称、案由、地点、涉案人姓名或编号检索当前登录民警有权限访问的案件目录，返回准确的 caseId、案名、案由与办案单位（不传 keyword 则列出当前有权访问的全部案件）。当用户提及案件名称但未给出明确案件编号时，应优先调用本工具解析真实 caseId。")
+    public Map<String, Object> searchCases(
+            @ToolParam(description = "可选：案件名称、地点、案由、涉案人姓名或编号关键词；留空则返回当前有权限访问的全部案件列表", required = false) String keyword) {
+        PolicePrincipal principal = requirePrincipal();
+        log.info("[MCP-GW:searchCases] user={} org={} keyword={}",
+                principal.userId(), principal.orgId(), keyword);
+        try {
+            return downstreamClient.searchCases(PoliceContextHolder.getRawJwt(), keyword == null ? "" : keyword);
+        } catch (Exception e) {
+            log.warn("[MCP-GW:searchCases] downstream error: {}", e.getMessage());
+            return Map.of("error", "案件目录检索服务暂不可用: " + e.getMessage(), "cases", List.of());
+        }
+    }
+
     @Tool(name = "searchCaseNotes",
-            description = "按关键词检索当前办案民警有权限查看的审讯笔录原文行，可按 caseId 限定案件范围。返回命中的笔录ID、行号、被讯问人和原话内容。")
+            description = "检索当前办案民警有权限查看的审讯笔录原文行与案件基础信息。可按 caseId 查看指定案件全部笔录（keyword 留空），或结合 keyword 精准定位特定供述；传入无权访问的 caseId 时返回 ABAC 拦截。")
     public Map<String, Object> searchCaseNotes(
-            @ToolParam(description = "要检索的案情关键词、人名、地点或金额表述") String keyword,
-            @ToolParam(description = "可选案件ID（如 C001），不传则检索当前民警有权限的全部案件", required = false) String caseId) {
+            @ToolParam(description = "可选：要检索的案情关键词、人名、地点或金额表述；若需查看指定案件的完整笔录原文与案情概览可留空并传入 caseId", required = false) String keyword,
+            @ToolParam(description = "可选：案件编号（如 C001）；传入时执行实时 ABAC 权限校验并限定在该案件范围内检索，不传则按当前权限范围做全局关键词检索", required = false) String caseId) {
         PolicePrincipal principal = requirePrincipal();
         log.info("[MCP-GW:searchCaseNotes] user={} org={} keyword={} caseId={}",
                 principal.userId(), principal.orgId(), keyword, caseId);
         try {
-            return downstreamClient.searchCaseNotes(PoliceContextHolder.getRawJwt(), keyword, caseId);
+            return downstreamClient.searchCaseNotes(PoliceContextHolder.getRawJwt(), keyword == null ? "" : keyword, caseId);
         } catch (Exception e) {
             log.warn("[MCP-GW:searchCaseNotes] downstream error: {}", e.getMessage());
             return Map.of("error", "笔录检索服务暂不可用: " + e.getMessage(), "notes", List.of());
@@ -74,12 +89,14 @@ public class PoliceMcpTools {
     }
 
     @Tool(name = "searchActiveLaws",
-            description = "检索现行有效权威法律法规条文（内置三重过期过滤、BM25+向量混合召回与精排，返回 Top-5 完整权威法条原文）。")
+            description = "检索现行有效权威法律法规条文（内置三重过期过滤、Self-Query 法典范围对齐与精确条号直查、BM25+向量混合召回与精排，返回 Top-5 完整权威法条原文）。")
     public Map<String, Object> searchActiveLaws(
-            @ToolParam(description = "法律问题、案由或法条检索词，如：为赌博提供条件赌资较大如何处罚") String query) {
-        log.info("[MCP-GW:searchActiveLaws] query={}", query);
+            @ToolParam(description = "法律问题、案由或法条检索词，如：为赌博提供条件赌资较大如何处罚；或：刑事诉讼法第二百九十二条") String query,
+            @ToolParam(description = "可选：仅当民警明确查询某部特定法律条文时填写规范法名（不含书名号，如 刑事诉讼法、刑法、治安管理处罚法）；普通案情检索留空", required = false) String lawName,
+            @ToolParam(description = "可选：仅当民警明确查询具体条号时填写规范中文条号（如 第二百九十二条、第一百三十三条之一）；普通案情检索留空", required = false) String articleNo) {
+        log.info("[MCP-GW:searchActiveLaws] query={} lawName={} articleNo={}", query, lawName, articleNo);
         try {
-            RagContractDtos.LawSearchTraceDto trace = downstreamClient.searchActiveLaws(query, 5);
+            RagContractDtos.LawSearchTraceDto trace = downstreamClient.searchActiveLaws(query, 5, lawName, articleNo);
             List<Map<String, Object>> laws = new ArrayList<>();
             if (trace.getResults() != null) {
                 // 裁剪掉 bm25Rank / rrfScore 等机器调试字段，向大模型返回最精炼权威法条节省 Token
@@ -95,11 +112,17 @@ public class PoliceMcpTools {
                     laws.add(row);
                 }
             }
-            return Map.of(
-                    "rewrittenQuery", trace.getRewrittenQuery() == null ? query : trace.getRewrittenQuery(),
-                    "totalHits", laws.size(),
-                    "laws", laws
-            );
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("rewrittenQuery", trace.getRewrittenQuery() == null ? query : trace.getRewrittenQuery());
+            if (trace.getQueryType() != null && !trace.getQueryType().isBlank()) {
+                payload.put("queryType", trace.getQueryType());
+            }
+            if (trace.getFilterNote() != null && !trace.getFilterNote().isBlank()) {
+                payload.put("filterNote", trace.getFilterNote());
+            }
+            payload.put("totalHits", laws.size());
+            payload.put("laws", laws);
+            return payload;
         } catch (Exception e) {
             log.warn("[MCP-GW:searchActiveLaws] downstream error: {}", e.getMessage());
             return Map.of("error", "法条检索服务暂不可用: " + e.getMessage(), "laws", List.of());

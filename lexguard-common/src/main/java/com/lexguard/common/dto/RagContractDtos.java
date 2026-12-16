@@ -40,8 +40,13 @@ public final class RagContractDtos {
     @AllArgsConstructor
     public static class LawSearchTraceDto {
         private String rawQuery;
+        private String queryType;
+        private String targetLawName;
+        private String targetArticleNo;
+        private String filterNote;
         private String rewrittenQuery;
         private List<String> keywords;
+        private int exactArticleHitCount;
         private int bm25HitCount;
         private int knnHitCount;
         private int rrfCandidateCount;
@@ -73,6 +78,8 @@ public final class RagContractDtos {
         private List<String> recentHistory;
         private int topK;
         private boolean enableRewrite;
+        private String targetLawName;
+        private String targetArticleNo;
     }
 
     @Data

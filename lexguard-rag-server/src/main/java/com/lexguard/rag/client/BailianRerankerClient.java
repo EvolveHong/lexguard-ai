@@ -10,6 +10,7 @@ import org.springframework.web.client.RestClient;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -34,9 +35,15 @@ public class BailianRerankerClient {
     public record RerankItem(int index, double relevanceScore) {
     }
 
-    public List<RerankItem> rerank(String query, List<String> documents, int topN) {
+    public List<RerankItem> rerank(String query, List<String> documents, int topN, String instruct) {
         if (documents == null || documents.isEmpty()) {
             return List.of();
+        }
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        parameters.put("return_documents", false);
+        parameters.put("top_n", Math.min(topN, documents.size()));
+        if (instruct != null && !instruct.isBlank()) {
+            parameters.put("instruct", instruct.trim());
         }
         Map<String, Object> body = Map.of(
                 "model", props.getRerankModel(),
@@ -44,10 +51,7 @@ public class BailianRerankerClient {
                         "query", query,
                         "documents", documents
                 ),
-                "parameters", Map.of(
-                        "return_documents", false,
-                        "top_n", Math.min(topN, documents.size())
-                )
+                "parameters", parameters
         );
 
         JsonNode root = restClient.post()

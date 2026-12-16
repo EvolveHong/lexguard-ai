@@ -28,6 +28,18 @@ public class McpDownstreamClient {
         this.ragRestClient = ragRestClient;
     }
 
+    public Map<String, Object> searchCases(String rawJwt, String keyword) {
+        ApiResponse<Map<String, Object>> resp = bizRestClient.get()
+                .uri(uriBuilder -> uriBuilder.path("/internal/biz/cases/search")
+                        .queryParam("keyword", keyword == null ? "" : keyword.trim())
+                        .build())
+                .header(HttpHeaders.AUTHORIZATION, bearer(rawJwt))
+                .retrieve()
+                .body(new ParameterizedTypeReference<>() {
+                });
+        return unwrapMap(resp, "案件目录检索返回为空");
+    }
+
     public Map<String, Object> searchCaseNotes(String rawJwt, String keyword, String caseId) {
         ApiResponse<Map<String, Object>> resp = bizRestClient.post()
                 .uri("/internal/biz/notes/search")
@@ -63,6 +75,13 @@ public class McpDownstreamClient {
     }
 
     public RagContractDtos.LawSearchTraceDto searchActiveLaws(String query, int topK) {
+        return searchActiveLaws(query, topK, null, null);
+    }
+
+    public RagContractDtos.LawSearchTraceDto searchActiveLaws(String query,
+                                                              int topK,
+                                                              String targetLawName,
+                                                              String targetArticleNo) {
         ApiResponse<RagContractDtos.LawSearchTraceDto> resp = ragRestClient.post()
                 .uri("/internal/rag/search")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -71,6 +90,8 @@ public class McpDownstreamClient {
                         .recentHistory(List.of())
                         .topK(topK)
                         .enableRewrite(false)
+                        .targetLawName(targetLawName)
+                        .targetArticleNo(targetArticleNo)
                         .build())
                 .retrieve()
                 .body(new ParameterizedTypeReference<>() {

@@ -163,6 +163,114 @@ public class InquestBizService {
     }
 
     /**
+     * 供 MCP 网关转发调用的授权案件目录检索（Entity Resolution）：
+     * 严格按当前民警实时 ABAC 过滤可见案件，支持按案名/案由/单位/涉案人/编号解析真实 caseId；
+     * 无权访问的他所案件在过滤层静默不可见（防存在性探测）。
+     */
+    public Map<String, Object> searchAuthorizedCasesWithAbac(String keyword) {
+        PolicePrincipal principal = requirePrincipal();
+        String cleanKeyword = keyword == null ? "" : keyword.trim();
+        String userLabel = principal.userName() + "(" + principal.orgName() + ")";
+        log.info("[BIZ:searchCases] user={} org={} keyword={}",
+                principal.userId(), principal.orgId(), cleanKeyword);
+
+        List<CaseInfoEntity> allCases = caseMapper.selectList(
+                new LambdaQueryWrapper<CaseInfoEntity>().orderByAsc(CaseInfoEntity::getCaseId));
+        List<Map<String, Object>> matched = new ArrayList<>();
+
+        for (CaseInfoEntity ci : allCases) {
+            List<String> handlers = parseJsonList(ci.getHandlerIds());
+            if (!principal.canAccessCase(ci.getOrgId(), ci.getOrgPath(), handlers)) {
+                continue;
+            }
+            List<PersonInfoEntity> persons = personMapper.selectList(
+                    new LambdaQueryWrapper<PersonInfoEntity>().eq(PersonInfoEntity::getCaseId, ci.getCaseId()));
+            List<String> personNames = persons.stream()
+                    .map(PersonInfoEntity::getPersonName)
+                    .filter(n -> n != null && !n.isBlank())
+                    .toList();
+
+            String searchable = String.join(" ",
+                    safe(ci.getCaseId()),
+                    safe(ci.getCaseNo()),
+                    safe(ci.getCaseName()),
+                    safe(ci.getCaseType()),
+                    safe(ci.getCaseReason()),
+                    safe(ci.getOrgName()),
+                    String.join(" ", personNames));
+
+            if (cleanKeyword.isEmpty() || matchesCaseKeyword(searchable, cleanKeyword)) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("caseId", ci.getCaseId());
+                row.put("caseNo", safe(ci.getCaseNo()));
+                row.put("caseName", safe(ci.getCaseName()));
+                row.put("caseType", safe(ci.getCaseType()));
+                row.put("caseReason", safe(ci.getCaseReason()));
+                row.put("orgName", safe(ci.getOrgName()));
+                row.put("persons", personNames);
+                matched.add(row);
+            }
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("authorizedUser", userLabel);
+        out.put("scopeNote", "已按当前权限范围过滤（" + principal.orgName() + "）");
+        out.put("totalHits", matched.size());
+        out.put("cases", matched);
+        return out;
+    }
+
+    /**
+     * 通用文本检索匹配（零业务词表硬编码）：
+     * 1) 空白分词后全词子串命中，或整体直接子串命中；
+     * 2) 针对中文缩略案名（如“城西盗窃案”匹配“王某城西小区盗窃电动车案”），按通用字符 2-gram 重合度判定（需至少命中 2 个不重叠二元组且覆盖率 >= 40%）。
+     */
+    static boolean matchesCaseKeyword(String searchableText, String keyword) {
+        if (keyword == null || keyword.isBlank()) {
+            return true;
+        }
+        if (searchableText == null || searchableText.isBlank()) {
+            return false;
+        }
+        String normText = searchableText.toLowerCase();
+        String normKw = keyword.trim().toLowerCase();
+        if (normText.contains(normKw)) {
+            return true;
+        }
+        String[] spaceTokens = normKw.split("\\s+");
+        if (spaceTokens.length > 1) {
+            boolean allHit = true;
+            for (String tok : spaceTokens) {
+                if (!tok.isEmpty() && !normText.contains(tok)) {
+                    allHit = false;
+                    break;
+                }
+            }
+            if (allHit) {
+                return true;
+            }
+        }
+        String compactKw = normKw.replaceAll("[\\s《》“”\"'()（）·、,，。:：]", "");
+        if (compactKw.length() < 4) {
+            return normText.contains(compactKw);
+        }
+        String compactText = normText.replaceAll("\\s+", "");
+        int totalBigrams = compactKw.length() - 1;
+        int matchedBigrams = 0;
+        for (int i = 0; i < totalBigrams; i++) {
+            String bg = compactKw.substring(i, i + 2);
+            if (compactText.contains(bg)) {
+                matchedBigrams++;
+            }
+        }
+        return matchedBigrams >= 2 && (double) matchedBigrams / totalBigrams >= 0.40;
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
+    }
+
+    /**
      * 供 MCP 网关转发调用的办案区状态查询：唯一收口 ABAC 数据权限校验与身份证号脱敏。
      */
     public Map<String, Object> queryPersonZoneStatusWithAbac(String caseId) {

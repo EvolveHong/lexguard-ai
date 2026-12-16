@@ -32,9 +32,25 @@ const docTypeLabels = {
 const lawSearch = reactive({
   query: '帮别人提供场地打牌抽水怎么罚？',
   rewrite: true,
+  topK: 5,
   loading: false,
   trace: null
 });
+
+const queryTypeBadgeClass = (qt) => {
+  if (qt === 'ARTICLE_LOOKUP') return 'badge-amber';
+  if (qt === 'FACT_SEARCH') return 'badge-blue';
+  if (qt === 'FALLBACK') return 'badge-red';
+  return 'badge-gray';
+};
+
+const queryTypeLabel = (qt) => {
+  if (qt === 'ARTICLE_LOOKUP') return 'ARTICLE_LOOKUP (查法典/条号)';
+  if (qt === 'FACT_SEARCH') return 'FACT_SEARCH (案情检索)';
+  if (qt === 'FALLBACK') return 'FALLBACK (改写降级)';
+  if (qt === 'BYPASSED') return 'BYPASSED (未开改写)';
+  return qt || '';
+};
 
 const draftEditModal = reactive({
   visible: false,
@@ -52,6 +68,7 @@ const filteredInspectParents = computed(() => {
   if (!kw) return chunkInspect.value.parents;
   return chunkInspect.value.parents.filter(p =>
     (p.articleNo || '').includes(kw) ||
+    (p.partTitle || '').includes(kw) ||
     (p.chapterTitle || '').includes(kw) ||
     (p.fullText || '').includes(kw) ||
     (p.parentId || '').includes(kw)
@@ -95,7 +112,7 @@ async function loadLawDocs() {
         await inspectLawChunks(target.id);
       } else if (target && target.status === 'PARSE_FAILED') {
         pendingInspectDocId.value = null;
-        lawUploadMsgType.value = 'info';
+        lawUploadMsgType.value = 'danger';
         lawUploadMsg.value = `异步解析失败（docId=${target.id}）：${target.auditMissingNos || '请检查文档内容后重新上传'}`;
       }
     } else if (docs.length > 0 && !chunkInspect.value) {
@@ -155,6 +172,7 @@ async function saveDraftParent() {
     });
     chunkInspect.value = updated;
     draftEditModal.visible = false;
+    lawUploadMsgType.value = 'ok';
     lawUploadMsg.value = `草稿条文已保存（共 ${updated.parentCount} 条父块），MD5 指纹与连续性审计已同步刷新！`;
     await loadLawDocs();
   } catch (err) {
@@ -172,6 +190,7 @@ async function deleteDraftParent(parentId) {
     const docId = chunkInspect.value.doc.id;
     const updated = await apiJson(`/api/law/${docId}/parents/${encodeURIComponent(parentId)}`, { method: 'DELETE' });
     chunkInspect.value = updated;
+    lawUploadMsgType.value = 'ok';
     lawUploadMsg.value = `已删除草稿父条文 ${parentId}（剩余 ${updated.parentCount} 条），连续性审计已刷新。`;
     await loadLawDocs();
   } catch (err) {
@@ -221,6 +240,7 @@ async function publishLaw(docId) {
   lawBusy.value = true;
   try {
     const res = await apiJson('/api/law/publish/' + docId, { method: 'POST' });
+    lawUploadMsgType.value = 'ok';
     lawUploadMsg.value = `零空窗发布成功：复用未改条文 ${res.reusedArticleCount} 条，增量向量化 ${res.embeddedArticleCount} 条，软废止旧版 ${res.deprecatedArticleCount} 条 ES 文档！`;
     await loadLawDocs();
     await inspectLawChunks(docId);
@@ -260,7 +280,7 @@ async function runLawSearch() {
   if (!lawSearch.query.trim()) return;
   lawSearch.loading = true;
   try {
-    lawSearch.trace = await apiJson(`/api/law/search?query=${encodeURIComponent(lawSearch.query)}&topK=5&rewrite=${lawSearch.rewrite}`);
+    lawSearch.trace = await apiJson(`/api/law/search?query=${encodeURIComponent(lawSearch.query)}&topK=${lawSearch.topK}&rewrite=${lawSearch.rewrite}`);
   } finally {
     lawSearch.loading = false;
   }
@@ -276,7 +296,11 @@ onUnmounted(stopParsingPoll);
       <div class="kpi-card">
         <div class="kpi-label">MySQL 法规版本总数</div>
         <div class="kpi-value">{{ lawStats.mysqlDocTotal }}</div>
-        <div class="kpi-sub">ACTIVE {{ lawStats.mysqlActiveDocs }} · DRAFT {{ lawStats.mysqlDraftDocs }} · DEPRECATED {{ lawStats.mysqlDeprecatedDocs }}</div>
+        <div class="kpi-sub">
+          ACTIVE {{ lawStats.mysqlActiveDocs }} · DRAFT {{ lawStats.mysqlDraftDocs }} · DEPRECATED {{ lawStats.mysqlDeprecatedDocs }}
+          <span v-if="lawStats.mysqlParsingDocs"> · PARSING {{ lawStats.mysqlParsingDocs }}</span>
+          <span v-if="lawStats.mysqlFailedDocs"> · FAILED {{ lawStats.mysqlFailedDocs }}</span>
+        </div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">ES 父块总数 (lg_law_parent)</div>
@@ -338,12 +362,14 @@ onUnmounted(stopParsingPoll);
                 <strong>{{ d.lawName }}</strong>
                 <span class="badge badge-blue" style="margin-left:6px;">{{ docTypeLabels[d.docType] || d.docType }}</span>
                 <div class="mono muted">{{ d.lawCode }} · {{ d.version }} · {{ d.effectiveDate }} ~ {{ d.expireDate }}</div>
+                <div class="mono muted" style="font-size:11px;">
+                  {{ d.publishTime ? ('发布: ' + d.publishTime.replace('T', ' ')) : (d.createTime ? ('入库: ' + d.createTime.replace('T', ' ')) : '') }}
+                </div>
               </td>
               <td>
                 <span
                   class="badge"
-                  :class="d.status === 'ACTIVE' ? 'badge-green' : (d.status === 'DRAFT' ? 'badge-amber' : (d.status === 'PARSING' ? 'badge-blue' : 'badge-gray'))"
-                  :style="d.status === 'PARSE_FAILED' ? 'background:#fee2e2;color:#b91c1c;' : ''"
+                  :class="d.status === 'ACTIVE' ? 'badge-green' : (d.status === 'DRAFT' ? 'badge-amber' : (d.status === 'PARSING' ? 'badge-blue' : (d.status === 'PARSE_FAILED' ? 'badge-red' : 'badge-gray')))"
                 >
                   {{ d.status === 'PARSING' ? 'PARSING 解析中...' : d.status }}
                 </span>
@@ -369,27 +395,65 @@ onUnmounted(stopParsingPoll);
           <h3 class="card-title">混合检索精排实验室（Rewrite → BM25+kNN → RRF → qwen3-rerank）</h3>
         </div>
         <div class="toolbar">
-          <input class="input" style="flex:1;" v-model="lawSearch.query" @keyup.enter="runLawSearch" placeholder="输入口语化问题，如：帮别人提供场地打牌抽水怎么罚？" />
+          <input class="input" style="flex:1;" v-model="lawSearch.query" @keyup.enter="runLawSearch" placeholder="输入口语化问题或条号，如：刑事诉讼法292条怎么理解" />
+          <select class="select" v-model.number="lawSearch.topK" style="width:86px;" title="返回条数 Top-K">
+            <option :value="3">Top-3</option>
+            <option :value="5">Top-5</option>
+            <option :value="10">Top-10</option>
+          </select>
           <label class="muted"><input type="checkbox" v-model="lawSearch.rewrite" /> Query Rewrite</label>
           <button class="btn btn-primary" :disabled="lawSearch.loading" @click="runLawSearch">执行检索</button>
         </div>
         <div v-if="lawSearch.trace">
           <div class="status-banner info">
-            <span>改写后：<strong>{{ lawSearch.trace.rewrittenQuery }}</strong></span>
-            <span class="mono">{{ lawSearch.trace.costMs }}ms</span>
+            <div>
+              <div v-if="lawSearch.trace.rawQuery && lawSearch.trace.rawQuery !== lawSearch.trace.rewrittenQuery" class="muted" style="font-size:12px;">
+                原问句：{{ lawSearch.trace.rawQuery }}
+              </div>
+              <span>改写后：<strong>{{ lawSearch.trace.rewrittenQuery }}</strong></span>
+            </div>
+            <span class="mono"><strong>{{ lawSearch.trace.costMs }}ms</strong></span>
+          </div>
+          <div class="kw-strip">
+            <span class="muted">BM25 关键词 (2.0x boost)：</span>
+            <template v-if="lawSearch.trace.keywords && lawSearch.trace.keywords.length">
+              <span v-for="(kw, i) in lawSearch.trace.keywords" :key="i" class="kw-pill">{{ kw }}</span>
+            </template>
+            <span v-else class="muted">无（未开启改写或已降级）</span>
           </div>
           <div class="toolbar">
+            <span v-if="lawSearch.trace.queryType" class="badge" :class="queryTypeBadgeClass(lawSearch.trace.queryType)">意图: {{ queryTypeLabel(lawSearch.trace.queryType) }}</span>
+            <span v-if="lawSearch.trace.targetLawName" class="badge badge-amber">目标法典: {{ lawSearch.trace.targetLawName }}</span>
+            <span v-if="lawSearch.trace.targetArticleNo" class="badge badge-amber">目标条号: {{ lawSearch.trace.targetArticleNo }}</span>
+            <span v-if="lawSearch.trace.queryType === 'ARTICLE_LOOKUP' || lawSearch.trace.exactArticleHitCount > 0" class="badge badge-green">精确直查命中: {{ lawSearch.trace.exactArticleHitCount || 0 }}</span>
             <span class="badge badge-blue">BM25 命中: {{ lawSearch.trace.bm25HitCount }}</span>
             <span class="badge badge-blue">kNN 1024维命中: {{ lawSearch.trace.knnHitCount }}</span>
             <span class="badge badge-amber">RRF 候选: {{ lawSearch.trace.rrfCandidateCount }}</span>
-            <span class="badge badge-green">qwen3-rerank: {{ lawSearch.trace.rerankUsed ? '已启用' : '降级' }}</span>
+            <span class="badge" :class="lawSearch.trace.rerankUsed ? 'badge-green' : 'badge-amber'">qwen3-rerank: {{ lawSearch.trace.rerankUsed ? '已启用' : '降级(RRF)' }}</span>
+          </div>
+          <div v-if="lawSearch.trace.filterNote" class="status-banner" :class="lawSearch.trace.results?.length ? 'info' : 'warn'" style="margin-top:6px;">
+            <span>{{ lawSearch.trace.filterNote }}</span>
+          </div>
+          <div v-if="!lawSearch.trace.results?.length && !lawSearch.trace.filterNote" class="status-banner warn" style="margin-top:6px;">
+            <span>未命中现行有效法条</span>
           </div>
           <div v-for="(h, idx) in lawSearch.trace.results" :key="h.parentId" class="item-card">
             <div class="item-top">
               <strong>#{{ idx + 1 }} 《{{ h.lawName }}》{{ h.articleNo }}（{{ h.version }}）</strong>
-              <span class="badge badge-green mono">Rerank={{ h.rerankScore?.toFixed(4) }} | BM25#{{ h.bm25Rank }} kNN#{{ h.knnRank }}</span>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+                <span v-if="lawSearch.trace.rerankUsed" class="badge badge-green mono">Rerank={{ Number(h.rerankScore || 0).toFixed(4) }}</span>
+                <span class="badge badge-amber mono">RRF={{ Number(h.rrfScore || 0).toFixed(4) }}</span>
+                <span class="badge badge-blue mono">BM25 {{ h.bm25Rank > 0 ? ('#' + h.bm25Rank) : '未进Top30' }}</span>
+                <span class="badge badge-blue mono">kNN {{ h.knnRank > 0 ? ('#' + h.knnRank) : '未进Top30' }}</span>
+              </div>
             </div>
-            <div class="quote-box">{{ h.fullText }}</div>
+            <div class="meta-line mono">
+              <span>{{ h.parentId }}</span>
+              <span>· {{ h.lawCode }}</span>
+              <span v-if="h.chapterTitle && h.chapterTitle !== h.articleNo">· {{ h.chapterTitle }}</span>
+              <span v-if="h.effectiveDate">· 生效 {{ h.effectiveDate }}</span>
+            </div>
+            <div class="quote-box" style="white-space:pre-wrap;">{{ h.fullText }}</div>
           </div>
         </div>
       </div>
@@ -410,14 +474,15 @@ onUnmounted(stopParsingPoll);
           </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <input class="input" v-model="chunkFilter" placeholder="按条号或正文关键词筛选..." style="width:220px;" />
+          <input class="input" v-model="chunkFilter" placeholder="按条号、编章或正文筛选..." style="width:220px;" />
+          <span v-if="chunkFilter.trim()" class="mono muted">命中 {{ filteredInspectParents.length }} / {{ chunkInspect.parentCount }} 条</span>
           <button v-if="chunkInspect.doc.status === 'DRAFT'" class="btn btn-primary btn-sm" @click="openDraftParentModal(null)">
             + 手动补录缺失条文
           </button>
         </div>
       </div>
 
-      <div v-if="chunkInspect.doc.auditMissingNos" class="status-banner info">
+      <div v-if="chunkInspect.doc.auditMissingNos" class="status-banner warn">
         <span>
           <strong>条号连续性审计告警：</strong>{{ chunkInspect.doc.auditMissingNos }}
           <span v-if="chunkInspect.doc.status === 'DRAFT'"> — 可点击右上角「+ 手动补录缺失条文」或下方「编辑本条」在线修补</span>
@@ -429,7 +494,8 @@ onUnmounted(stopParsingPoll);
           <div>
             <span class="badge badge-blue">父块 Parent</span>
             <strong style="margin-left:6px;">{{ p.articleNo }}</strong>
-            <span class="muted" style="margin-left:8px;">{{ p.chapterTitle || '无章节头' }}</span>
+            <span v-if="p.partTitle" class="muted" style="margin-left:8px;">{{ p.partTitle }}</span>
+            <span v-if="p.chapterTitle && p.chapterTitle !== p.articleNo" class="muted" style="margin-left:8px;">{{ p.chapterTitle }}</span>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
             <span class="badge" :class="p.inEs ? 'badge-green' : 'badge-amber'">{{ p.inEs ? 'ES 已索引' : 'DRAFT 预览(未入ES)' }}</span>

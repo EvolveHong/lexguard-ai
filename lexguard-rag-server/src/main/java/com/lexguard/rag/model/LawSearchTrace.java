@@ -13,8 +13,13 @@ import java.util.List;
 @AllArgsConstructor
 public class LawSearchTrace {
     private String rawQuery;
+    private String queryType;
+    private String targetLawName;
+    private String targetArticleNo;
+    private String filterNote;
     private String rewrittenQuery;
     private List<String> keywords;
+    private int exactArticleHitCount;
     private int bm25HitCount;
     private int knnHitCount;
     private int rrfCandidateCount;

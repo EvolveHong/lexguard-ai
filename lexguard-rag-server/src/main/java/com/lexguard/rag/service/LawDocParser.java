@@ -100,8 +100,24 @@ public class LawDocParser {
     );
 
     /** 结构性行首特征（PDF 断行缝合时遇到这些行首绝不拼接到上一行末尾） */
-    private static final Pattern STRUCT_HEADING = Pattern.compile(
-            "^(第[一二三四五六七八九十百千零〇0-9]+[编章节条]|（[一二三四五六七八九十]+）|\\([一二三四五六七八九十]+\\)|[一二三四五六七八九十]+、|\\d+[.、]|【(表格记录|表格标题|表格内容|图表说明|基本案情|裁判要点|裁判理由|裁判结果|关键词|相关法条|典型意义)】|\\[图表说明])"
+    private static final Pattern STRUCT_HEADING_START = Pattern.compile(
+            "^(第[一二三四五六七八九十百千零〇0-9]+(?:分?编|[章节条])|"
+                    + "(?:序\\s*言|前\\s*言|总\\s*则|附\\s*则|目\\s*录)\\s*$|"
+                    + "(?:附\\s*件|附\\s*录|附\\s*表)(?:[一二三四五六七八九十0-9]+)?(?:[：:\\s]|$)|"
+                    + "（[一二三四五六七八九十百]+）|\\([一二三四五六七八九十百]+\\)|[一二三四五六七八九十百]+、|\\d+[.、](?!\\d)|"
+                    + "【(?:表格记录|表格标题|表格内容|图表说明|基本案情|裁判要点|裁判理由|裁判结果|关键词|相关法条|典型意义|案件经过|争议焦点|案情简介|处理结果)】|"
+                    + "\\[图表说明])"
+    );
+    /** 独立占行的结构标题特征（PDF 断行缝合时，prev 为独立标题行绝不与下一行正文粘连；注意不含“第X条”正文） */
+    private static final Pattern STANDALONE_HEADING_LINE = Pattern.compile(
+            "^(第[一二三四五六七八九十百零〇0-9]+(?:分?编|[章节])(?:\\s+.*|\\s*)$|"
+                    + "(?:序\\s*言|前\\s*言|总\\s*则|附\\s*则|目\\s*录)$|"
+                    + "(?:附\\s*件|附\\s*录|附\\s*表)(?:[一二三四五六七八九十0-9]+)?(?:[：:\\s].*|$)|"
+                    + "【(?:表格标题|基本案情|裁判要点|裁判理由|裁判结果|关键词|相关法条|典型意义|案件经过|争议焦点|案情简介|处理结果)】$)"
+    );
+    /** 短公文标题行（如“一、赌博案件裁量标准”“（一）为赌博提供条件”）：短且无句内逗号/句末标点时独立占行 */
+    private static final Pattern SHORT_GUIDELINE_HEADING_LINE = Pattern.compile(
+            "^(?:[一二三四五六七八九十百]+、|（[一二三四五六七八九十百]+）|\\([一二三四五六七八九十百]+\\))[^，,。；;？！?!]{1,36}$"
     );
 
     /**
@@ -195,9 +211,10 @@ public class LawDocParser {
                     if (isWordTocStyle(paragraph)) {
                         continue;
                     }
-                    String text = cleanLine(paragraph.getText());
-                    if (shouldKeepTextLine(text)) {
-                        orderedSlots.add(List.of(text));
+                    // 拆分段落内的 Word 软换行（Shift+Enter / <w:br/>），确保每行都能正确经过目录剥离与结构状态机
+                    List<String> paraLines = cleanToLines(paragraph.getText());
+                    if (!paraLines.isEmpty()) {
+                        orderedSlots.add(paraLines);
                     }
                     if (visualLayoutParser.isAvailable()) {
                         for (XWPFRun run : paragraph.getRuns()) {
@@ -534,20 +551,20 @@ public class LawDocParser {
      * <p>防误删保护：若“目 录”后未出现重复标题、且暂存行不足以证明是真正目录（既无同级多标题如第一章+第二章，也少于 3 条），
      * 则将暂存行原样回填，避免误吞正文真实标题。
      */
-    static List<String> stripPlainTocBlocks(List<String> lines) {
+    public static List<String> stripPlainTocBlocks(List<String> lines) {
         if (lines == null || lines.isEmpty()) {
             return List.of();
         }
         List<String> result = new ArrayList<>(lines.size());
         boolean inToc = false;
         List<String> tocBuffer = new ArrayList<>();
-        Set<String> seenNormalizedTitles = new HashSet<>();
+        // 仅记录目录首条入口标题（如“序言”“第一编总则”“第一章总则”），防止《民法典》多编下同名“第一章 一般规定”在目录中途误退出
+        String firstTocKey = null;
         Map<String, Integer> tierCounts = new HashMap<>();
 
         for (String line : lines) {
             if (!inToc) {
                 if (TOC_HEADER_LINE.matcher(line).matches()) {
-                    // 每次退出目录态均已清空暂存容器，此处直接切入目录态即可
                     inToc = true;
                     continue;
                 }
@@ -556,11 +573,11 @@ public class LawDocParser {
             }
 
             String normalizedKey = normalizeForTocMatch(line);
-            // 退出条件 1（最强信号）：再次遇到目录中已出现过的标题（如正文开头的第二个“序 言”或“第一章 总 则”）
-            if (!seenNormalizedTitles.isEmpty() && seenNormalizedTitles.contains(normalizedKey)) {
+            // 退出条件 1（最强信号）：再次遇到目录首条入口标题（如正文的第二个“序 言”或“第一编 总则”/“第一章 总则”）
+            if (firstTocKey != null && firstTocKey.equals(normalizedKey)) {
                 inToc = false;
                 tocBuffer.clear();
-                seenNormalizedTitles.clear();
+                firstTocKey = null;
                 tierCounts.clear();
                 result.add(line);
                 continue;
@@ -569,8 +586,10 @@ public class LawDocParser {
             // 仍在目录块中：当前行是纯结构标题（不含句末标点、字数短、不是“第X条”正文）
             String tier = resolvePlainTocEntryTier(line);
             if (tier != null) {
+                if (firstTocKey == null) {
+                    firstTocKey = normalizedKey;
+                }
                 tocBuffer.add(line);
-                seenNormalizedTitles.add(normalizedKey);
                 tierCounts.merge(tier, 1, Integer::sum);
                 continue;
             }
@@ -582,7 +601,7 @@ public class LawDocParser {
                 result.addAll(tocBuffer);
             }
             tocBuffer.clear();
-            seenNormalizedTitles.clear();
+            firstTocKey = null;
             tierCounts.clear();
             result.add(line);
         }
@@ -649,7 +668,7 @@ public class LawDocParser {
     /**
      * PDF 跨页/硬换行缝合：前一行未以终结标点收尾，且下一行不是结构标题或表格/图表语义行时自动拼接。
      */
-    String stitchBrokenLines(String raw) {
+    public String stitchBrokenLines(String raw) {
         List<String> cleaned = cleanToLines(raw);
         if (cleaned.isEmpty()) {
             return "";
@@ -664,8 +683,10 @@ public class LawDocParser {
             if (isStandaloneSemanticLine(prev)
                     || isStandaloneSemanticLine(line)
                     || endsWithTerminalPunctuation(prev)
-                    || STRUCT_HEADING.matcher(line).find()
-                    || STRUCT_HEADING.matcher(prev).matches()) {
+                    || closesParentheticalBlock(prev)
+                    || isStandaloneHeadingLine(prev)
+                    || STRUCT_HEADING_START.matcher(line).find()
+                    || isDocTitleBeforeParenthetical(prev, line)) {
                 stitched.add(line);
             } else {
                 stitched.set(stitched.size() - 1, prev + line);
@@ -704,6 +725,60 @@ public class LawDocParser {
     /** 表格展平行与图表说明行必须独立成行，严禁被断行缝合逻辑粘连在一起 */
     private boolean isStandaloneSemanticLine(String line) {
         return line.startsWith("【表格") || line.startsWith("【图表") || line.startsWith("[图表");
+    }
+
+    /** 独立占行的结构标题（编/分编/章/节/序言/前言/附则/附件/短公文标题），绝不与下一行正文粘连 */
+    private boolean isStandaloneHeadingLine(String line) {
+        if (line.isEmpty() || line.length() > 55) {
+            return false;
+        }
+        char last = line.charAt(line.length() - 1);
+        if (last == '。' || last == '；' || last == '？' || last == '！' || last == '.' || last == '?' || last == '!') {
+            return false;
+        }
+        return STANDALONE_HEADING_LINE.matcher(line).matches()
+                || SHORT_GUIDELINE_HEADING_LINE.matcher(line).matches();
+    }
+
+    /**
+     * 判断行尾是否闭合了一个整行或多行括号题注块（如“（1982年...修正）”），防止与后续正文粘连；
+     * 同时不影响句中插注折行（句中“……（简称违法）”不以左括号开头且左右括号数平衡，仍允许正常续行）。
+     */
+    private boolean closesParentheticalBlock(String line) {
+        if (line.isEmpty()) {
+            return false;
+        }
+        char last = line.charAt(line.length() - 1);
+        if (last != '）' && last != ')') {
+            return false;
+        }
+        char first = line.charAt(0);
+        if (first == '（' || first == '(') {
+            return true;
+        }
+        int openCount = 0;
+        int closeCount = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == '（' || c == '(') {
+                openCount++;
+            } else if (c == '）' || c == ')') {
+                closeCount++;
+            }
+        }
+        return closeCount > openCount;
+    }
+
+    /** 居中短文档标题后紧跟整行括号题注（如“中华人民共和国宪法\n（1982年...）”）时保持独立换行 */
+    private boolean isDocTitleBeforeParenthetical(String prev, String next) {
+        if (prev.isEmpty() || prev.length() > 40 || next.isEmpty()) {
+            return false;
+        }
+        char nextFirst = next.charAt(0);
+        if (nextFirst != '（' && nextFirst != '(') {
+            return false;
+        }
+        return !prev.contains("，") && !prev.contains(",") && !prev.contains("。") && !prev.contains("；");
     }
 
     private boolean endsWithTerminalPunctuation(String line) {

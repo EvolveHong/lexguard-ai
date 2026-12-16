@@ -35,7 +35,10 @@ public class RagInternalController {
     public ApiResponse<RagContractDtos.LawSearchTraceDto> search(@RequestBody RagContractDtos.RagSearchRequest req) {
         List<String> history = req.getRecentHistory() == null ? List.of() : req.getRecentHistory();
         int topK = req.getTopK() > 0 ? req.getTopK() : 5;
-        LawSearchTrace trace = lawHybridSearchService.search(req.getQuery(), history, topK, req.isEnableRewrite());
+        LawSearchTrace trace = lawHybridSearchService.search(
+                req.getQuery(), history, topK, req.isEnableRewrite(),
+                req.getTargetLawName(), req.getTargetArticleNo()
+        );
         return ApiResponse.ok(toTraceDto(trace));
     }
 
@@ -79,8 +82,13 @@ public class RagInternalController {
                 .build()).toList();
         return RagContractDtos.LawSearchTraceDto.builder()
                 .rawQuery(t.getRawQuery())
+                .queryType(t.getQueryType())
+                .targetLawName(t.getTargetLawName())
+                .targetArticleNo(t.getTargetArticleNo())
+                .filterNote(t.getFilterNote())
                 .rewrittenQuery(t.getRewrittenQuery())
                 .keywords(t.getKeywords())
+                .exactArticleHitCount(t.getExactArticleHitCount())
                 .bm25HitCount(t.getBm25HitCount())
                 .knnHitCount(t.getKnnHitCount())
                 .rrfCandidateCount(t.getRrfCandidateCount())

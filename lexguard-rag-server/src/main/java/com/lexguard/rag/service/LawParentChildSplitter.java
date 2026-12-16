@@ -8,7 +8,9 @@ import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -19,11 +21,25 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 法律垂直 RAG 多策略路由父子切片器（按 docType 显式路由，防止非成文法被文内引用条号劫持）：
- * - STATUTE（成文法）：编/章/节/条/款/项状态机 + 第一条之前前置内容（序言/前言/题注与说明）完整保留（seq=0）+ 条号连续性与字符守恒审计；
- * - INTERPRETATION（司法解释）：仅当正式条文 ≥ 2 条且占正文 ≥ 50% 才走条款切片，否则自动路由公文标题树；
- * - GUIDELINE（执法指引/红头通知/裁量基准/纪要）：强制走中文公文标题树 + 500+80 重叠滑窗，绝不被文内引用条号误切；
- * - CASE（判决书/指导案例/案件记录）：强制走裁判文书/案例语义结构锚点 + 500+80 重叠滑窗，绝不被文内引用法条误切。
+ * 法律垂直 RAG 标准父子切片器（严格对齐 LangChain ParentDocumentRetriever / LlamaIndex HierarchicalNodeParser / RAGFlow Chunk Packing）：
+ *
+ * <p><b>全系统唯二通用尺度（4:1 ~ 5:1 父子配比，零单文档特调魔数）</b>：
+ * <ul>
+ *   <li><b>父块 Parent（{@value #PARENT_CHUNK_SIZE} / {@value #PARENT_CHUNK_OVERLAP}）</b>：
+ *       所有非正式法条段落（题注与文首、附件、公文节、裁判文书节）统一上限 2000 字、重叠 200 字；
+ *       正式法条 {@code 第X条} 作为法律引据与 {@code articleHash} 增量 Diff 的业务主键保持单条完整。</li>
+ *   <li><b>子块 Child（{@value #CHILD_CHUNK_SIZE} / {@value #CHILD_CHUNK_OVERLAP}）</b>：
+ *       所有检索子块统一目标窗 450 字、边界重叠 80 字（中文 Embedding 黄金甜点，保证正文占比 ≥80%，防前缀淹没与刷屏 ES Top-30）。</li>
+ * </ul>
+ *
+ * <p><b>4 类文档树建父块策略</b>：
+ * <ul>
+ *   <li><b>STATUTE（成文法）</b>：第一条前所有非章标题正文原样保留为统一「题注与文首」（不猜名、不删字）；
+ *       正式条文维护 编/分编/章/节 4 级栈 + 独立附则 + 单调条号；最后一条后独立切出附件/附录/附表；</li>
+ *   <li><b>INTERPRETATION（司法解释）</b>：正式条文 ≥2 且正文覆盖率 ≥50% 走成文法，否则走公文标题栈；</li>
+ *   <li><b>GUIDELINE（公文/裁量基准）</b>：GB/T 9704 2 级容器标题栈（{@code 一、 / （一）}）拼上位路径防空壳父块；</li>
+ *   <li><b>CASE（裁判文书/指导案例）</b>：仅主结构锚点切节，首部与当事人自动收敛，进入正文后不被“被告人辩称”或引用法条误切。</li>
+ * </ul>
  */
 @Component
 public class LawParentChildSplitter {
@@ -33,38 +49,51 @@ public class LawParentChildSplitter {
     public static final String TYPE_GUIDELINE = "GUIDELINE";
     public static final String TYPE_CASE = "CASE";
 
-    private static final int CHILD_SPLIT_THRESHOLD = 350;
-    private static final int ENUM_SPLIT_THRESHOLD = 220;
-    private static final int MULTI_CLAUSE_SPLIT_THRESHOLD = 250;
-    private static final int WINDOW_SIZE = 500;
-    private static final int WINDOW_OVERLAP = 80;
+    /** 非正式法条父块通用目标窗口与重叠（对标 LlamaIndex 2048/512 与 LangChain 2000/400 工业标准） */
+    public static final int PARENT_CHUNK_SIZE = 2000;
+    public static final int PARENT_CHUNK_OVERLAP = 200;
+
+    /** 全部检索子块通用目标窗口与重叠（中文 Embedding 250~500 字黄金甜点） */
+    public static final int CHILD_CHUNK_SIZE = 450;
+    public static final int CHILD_CHUNK_OVERLAP = 80;
+
+    private static final String FRONTMATTER_LABEL = "题注与文首";
+    /** 中英双语标准递归分隔层级（句末标点 → 逗号 → 顿号 → 空格 → 字符硬切；不放裸 '.' 防劈断小数/版本号/日期） */
+    private static final String[] SENTENCE_SEPARATORS = {
+            "。", "；", "！", "？", ". ", "; ", "! ", "? ", ";", "!", "?", "，", ",", "、", " "
+    };
 
     private static final Pattern EXPLICIT_CLAUSE_PREFIX = Pattern.compile("^第[一二三四五六七八九十0-9]+款");
     private static final Pattern TOC_ONLY_LINE = Pattern.compile("^目\\s*录$");
-    private static final Pattern PREAMBLE_TITLE_LINE = Pattern.compile("^序\\s*言$");
-    private static final Pattern FOREWORD_TITLE_LINE = Pattern.compile("^前\\s*言$");
+    private static final Pattern SUPPLEMENTARY_CHAPTER_LINE = Pattern.compile("^附\\s*则$");
+    private static final Pattern APPENDIX_HEADING_PATTERN = Pattern.compile(
+            "^(附\\s*件|附\\s*录|附\\s*表)(?:[一二三四五六七八九十0-9]+)?(?:[：:\\s].*|$)"
+    );
 
     private static final Pattern PART_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+编(\\s+.*|\\s*)$");
+    private static final Pattern SUB_PART_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+分编(\\s+.*|\\s*)$");
     private static final Pattern CHAPTER_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+章(\\s+.*|\\s*)$");
     private static final Pattern SECTION_PATTERN = Pattern.compile("^第[一二三四五六七八九十百零〇0-9]+节(\\s+.*|\\s*)$");
     private static final Pattern ARTICLE_PATTERN = Pattern.compile(
             "^第([一二三四五六七八九十百千零〇0-9]+)条(?:之([一二三四五六七八九十0-9]+))?(\\s+.*|\\s*)$"
     );
-    // 仅拦截绝不可能作为独立法条开头的语法引用续接词
+    /** 仅拦截绝不可能作为独立法条开头的语法引用续接词（绝不误杀动词开头法条） */
     private static final Pattern REF_HINT = Pattern.compile(
             "^(的规定|之规定|所列|、|，|；|和|及|或者|至|以及)"
     );
     private static final Pattern ENUM_ITEM_PATTERN = Pattern.compile(
-            "^(（[一二三四五六七八九十百]+）|\\([一二三四五六七八九十百]+\\)|\\d+[.、])"
+            "^(（[一二三四五六七八九十百]+）|\\([一二三四五六七八九十百]+\\)|\\d+[.、](?!\\d))"
     );
-    private static final Pattern GUIDELINE_HEADING = Pattern.compile(
-            "^([一二三四五六七八九十]+、|（[一二三四五六七八九十]+）|\\([一二三四五六七八九十]+\\)|\\d+\\.(?!\\d))"
-    );
-    private static final Pattern CASE_ANCHOR_PATTERN = Pattern.compile(
-            "^(【(关键词|裁判要点|相关法条|基本案情|裁判结果|裁判理由|典型意义|案件经过|争议焦点)】|"
-                    + "(公诉机关|原告|被告人|上诉人|被上诉人|申请人|被申请人|第三人|当事人信息|审理经过|"
-                    + "经审理查明|本院查明|经审查查明|经依法审查查明|基本案情|案件事实|争议焦点|"
-                    + "本院认为|裁判理由|裁判要旨|判决如下|裁定如下|决定如下|处理结果)[：:，,\\s]?)"
+
+    /** 公文 2 级容器标题（一级“一、”，二级“（一）”） */
+    private static final Pattern GUIDELINE_H1_PATTERN = Pattern.compile("^[一二三四五六七八九十百]+、.*");
+    private static final Pattern GUIDELINE_H2_PATTERN = Pattern.compile("^(?:（[一二三四五六七八九十百]+）|\\([一二三四五六七八九十百]+\\)).*");
+
+    /** 裁判文书与指导案例主结构锚点（不含正文高频“被告人/原告”，防“本院认为”中途误切） */
+    private static final Pattern CASE_MAJOR_ANCHOR_PATTERN = Pattern.compile(
+            "^(【(关键词|裁判要点|相关法条|基本案情|裁判结果|裁判理由|典型意义|案件经过|争议焦点|案情简介|处理结果)】|"
+                    + "(审理经过|经审理查明|本院查明|经审查查明|经依法审查查明|基本案情|案件事实|争议焦点|"
+                    + "本院认为|裁判理由|裁判要旨|判决如下|裁定如下|决定如下|处理结果)(?:[：:，,\\s]|$))"
     );
 
     private static final Map<Character, Integer> CN_DIGIT = new HashMap<>();
@@ -94,53 +123,53 @@ public class LawParentChildSplitter {
         String safeExpire = (expireDate == null || expireDate.isBlank()) ? "9999-12-31" : expireDate;
         String requestedType = normalizeDocType(docType);
 
-        List<LawParentChunk> parents;
+        ParentBuildOutcome outcome;
         boolean runArticleAudit;
         String resolvedDocType = requestedType;
 
         switch (requestedType) {
             case TYPE_GUIDELINE -> {
-                parents = splitGuidelineParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
+                outcome = splitGuidelineParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
                 runArticleAudit = false;
             }
             case TYPE_CASE -> {
-                parents = splitCaseParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
+                outcome = splitCaseParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
                 runArticleAudit = false;
             }
             case TYPE_INTERPRETATION -> {
-                StatuteParseOutcome probe = splitStatuteParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
-                int totalBodyChars = countBodyChars(cleanText);
+                ParentBuildOutcome probe = splitStatuteParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
+                int totalBodyChars = Math.max(0, countNonWhitespaceLinesChars(cleanText) - probe.skippedHeadingChars());
                 double articleCoverage = totalBodyChars == 0 ? 0.0 : (double) probe.formalArticleChars() / totalBodyChars;
                 if (probe.formalArticleCount() >= 2 && articleCoverage >= 0.50) {
-                    parents = probe.parents();
+                    outcome = probe;
                     runArticleAudit = true;
                 } else {
-                    parents = splitGuidelineParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
+                    outcome = splitGuidelineParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
                     runArticleAudit = false;
                 }
             }
             default -> {
-                // STATUTE 成文法模式（仅当全文 0 条第X条时兜底降级为公文/滑窗模式）
-                StatuteParseOutcome outcome = splitStatuteParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
-                if (outcome.formalArticleCount() > 0) {
-                    parents = outcome.parents();
+                ParentBuildOutcome statuteOutcome = splitStatuteParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
+                if (statuteOutcome.formalArticleCount() > 0) {
+                    outcome = statuteOutcome;
                     runArticleAudit = true;
                     resolvedDocType = TYPE_STATUTE;
                 } else {
-                    parents = splitGuidelineParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
+                    outcome = splitGuidelineParents(lawCode, lawName, version, effectiveDate, safeExpire, cleanText);
                     runArticleAudit = false;
                     resolvedDocType = TYPE_GUIDELINE;
                 }
             }
         }
 
+        List<LawParentChunk> parents = outcome.parents();
         List<LawChildChunk> children = new ArrayList<>();
         for (LawParentChunk parent : parents) {
             children.addAll(splitParentToChildren(parent));
         }
 
         List<String> missingNos = runArticleAudit ? auditMissingArticles(parents) : List.of();
-        double charLossRate = computeCharLossRate(cleanText, parents, runArticleAudit);
+        double charLossRate = computeCharLossRate(cleanText, parents, outcome.skippedHeadingChars());
 
         return LawSplitReport.builder()
                 .lawCode(lawCode)
@@ -168,61 +197,151 @@ public class LawParentChildSplitter {
         };
     }
 
-    private record StatuteParseOutcome(List<LawParentChunk> parents, int formalArticleCount, int formalArticleChars) {
+    private record ParentBuildOutcome(
+            List<LawParentChunk> parents,
+            int formalArticleCount,
+            int formalArticleChars,
+            int skippedHeadingChars
+    ) {
     }
 
-    /**
-     * 策略 1：成文法状态机（保留第一条之前全部实质前置内容为 seq=0 的“序言/前言/题注与说明”父块）。
-     */
-    private StatuteParseOutcome splitStatuteParents(String lawCode,
-                                                    String lawName,
-                                                    String version,
-                                                    String effectiveDate,
-                                                    String expireDate,
-                                                    String cleanText) {
+    // ==================== 策略 1：成文法状态机（题注与文首 / 正式条文 / 后置附件） ====================
+
+    private ParentBuildOutcome splitStatuteParents(String lawCode,
+                                                   String lawName,
+                                                   String version,
+                                                   String effectiveDate,
+                                                   String expireDate,
+                                                   String cleanText) {
         List<LawParentChunk> parents = new ArrayList<>();
         if (cleanText == null || cleanText.isBlank()) {
-            return new StatuteParseOutcome(parents, 0, 0);
+            return new ParentBuildOutcome(parents, 0, 0, 0);
         }
         String[] lines = cleanText.split("\n");
+
+        // 4 级成文法标题栈：编 / 分编 / 章 / 节
         String currentPart = "";
+        String currentSubPart = "";
         String currentChapter = "";
         String currentSection = "";
 
-        List<String> preambleLines = new ArrayList<>();
+        // 前导区：第一条之前所有非章标题正文原样收集，统一命名为“题注与文首”，不删字、不猜标题名
+        boolean enteredArticles = false;
+        List<String> frontmatterLines = new ArrayList<>();
+        int[] frontmatterSeqCounter = {0};
+        Map<String, Integer> nonArticleLabelDup = new HashMap<>();
+
+        // 正式法条状态
         String activeArticleNo = null;
         double activeSeq = 0.0;
         String activePart = "";
         String activeChapter = "";
         StringBuilder activeBody = new StringBuilder();
-        double lastSeq = 0.0;
+        double lastArticleSeq = 0.0;
+
+        // 后置附件区（最后一条之后独立切分，绝不吞进最后一条）
+        boolean inAppendix = false;
+        String appendixLabel = "";
+        String appendixChapter = "";
+        List<String> appendixLines = new ArrayList<>();
+        int[] appendixSeqCounter = {0};
 
         int formalCount = 0;
         int formalChars = 0;
+        int skippedHeadingChars = 0;
 
         for (String rawLine : lines) {
             String line = rawLine.trim();
-            if (line.isEmpty() || TOC_ONLY_LINE.matcher(line).matches()) {
+            if (line.isEmpty()) {
                 continue;
             }
-            // 1) 三层章节状态机：遇到上级标题时自动清空下级（如进入新“章”清空旧“节”）
-            if (isHeadingLine(PART_PATTERN, line)) {
-                currentPart = normalizeHeadingTitle(line);
-                currentChapter = "";
-                currentSection = "";
-                continue;
-            }
-            if (isHeadingLine(CHAPTER_PATTERN, line)) {
-                currentChapter = normalizeHeadingTitle(line);
-                currentSection = "";
-                continue;
-            }
-            if (isHeadingLine(SECTION_PATTERN, line)) {
-                currentSection = normalizeHeadingTitle(line);
+            if (TOC_ONLY_LINE.matcher(line).matches()) {
+                skippedHeadingChars += line.length();
                 continue;
             }
 
-            // 2) 正式条号状态机：要求条号单调递增且不命中语法引用续接词（如“第七十一条的规定”）
+            // 1) 后置附件/附录/附表标题（进入正式条文后遇到独立附件标题，立即收尾最后一条正式法条）
+            if (enteredArticles && isHeadingLine(APPENDIX_HEADING_PATTERN, line)) {
+                if (activeArticleNo != null) {
+                    String body = activeBody.toString().trim();
+                    parents.add(buildParent(lawCode, lawName, version, activePart, activeChapter,
+                            activeArticleNo, activeSeq, effectiveDate, expireDate, body));
+                    formalCount++;
+                    formalChars += countNonWhitespaceLinesChars(body);
+                    activeArticleNo = null;
+                    activeBody = new StringBuilder();
+                } else if (inAppendix) {
+                    flushAppendixSection(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                            appendixLabel, appendixChapter, appendixLines, lastArticleSeq, appendixSeqCounter, nonArticleLabelDup);
+                }
+                inAppendix = true;
+                String normalizedAppendix = normalizeAppendixHeading(line);
+                appendixLabel = extractAppendixLabel(normalizedAppendix);
+                appendixChapter = normalizedAppendix.equals(appendixLabel) ? "" : normalizedAppendix;
+                appendixLines.clear();
+                skippedHeadingChars += line.length();
+                continue;
+            }
+
+            if (inAppendix) {
+                appendixLines.add(line);
+                continue;
+            }
+
+            // 2) 4 级成文法结构标题栈（编 / 分编 / 章 / 节 / 独立附则）：上级变更自动清空下级
+            if (isHeadingLine(PART_PATTERN, line)) {
+                if (!enteredArticles) {
+                    flushFrontmatter(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                            frontmatterLines, frontmatterSeqCounter, nonArticleLabelDup);
+                }
+                currentPart = normalizeHeadingTitle(line);
+                currentSubPart = "";
+                currentChapter = "";
+                currentSection = "";
+                skippedHeadingChars += line.length();
+                continue;
+            }
+            if (isHeadingLine(SUB_PART_PATTERN, line)) {
+                if (!enteredArticles) {
+                    flushFrontmatter(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                            frontmatterLines, frontmatterSeqCounter, nonArticleLabelDup);
+                }
+                currentSubPart = normalizeHeadingTitle(line);
+                currentChapter = "";
+                currentSection = "";
+                skippedHeadingChars += line.length();
+                continue;
+            }
+            if (isHeadingLine(CHAPTER_PATTERN, line)) {
+                if (!enteredArticles) {
+                    flushFrontmatter(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                            frontmatterLines, frontmatterSeqCounter, nonArticleLabelDup);
+                }
+                currentChapter = normalizeHeadingTitle(line);
+                currentSection = "";
+                skippedHeadingChars += line.length();
+                continue;
+            }
+            if (isHeadingLine(SECTION_PATTERN, line)) {
+                if (!enteredArticles) {
+                    flushFrontmatter(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                            frontmatterLines, frontmatterSeqCounter, nonArticleLabelDup);
+                }
+                currentSection = normalizeHeadingTitle(line);
+                skippedHeadingChars += line.length();
+                continue;
+            }
+            if (enteredArticles && SUPPLEMENTARY_CHAPTER_LINE.matcher(line).matches()) {
+                // 独立无章号的“附则”按《立法技术规范》位于法典顶层（与“编”平级），需清空前序编/分编；带章号的“第X章 附则”已由 CHAPTER_PATTERN 处理
+                currentPart = "";
+                currentSubPart = "";
+                currentChapter = "附则";
+                currentSection = "";
+                skippedHeadingChars += line.length();
+                continue;
+            }
+
+            // 3) 正式条号状态机：要求条号单调递增且不命中纯语法引用续接词
             Matcher m = ARTICLE_PATTERN.matcher(line);
             if (m.matches()) {
                 String mainCn = m.group(1);
@@ -231,20 +350,15 @@ public class LawParentChildSplitter {
                 double candidateSeq = parseChineseArticleSeq(mainCn, subCn);
 
                 boolean refFalseSplit = REF_HINT.matcher(tail).find();
-                boolean monotonicOk = (lastSeq == 0.0 && candidateSeq > 0.0)
-                        || (candidateSeq > lastSeq);
+                boolean monotonicOk = (lastArticleSeq == 0.0 && candidateSeq > 0.0)
+                        || (candidateSeq > lastArticleSeq);
 
                 if (candidateSeq > 0.0 && monotonicOk && !refFalseSplit) {
-                    if (activeArticleNo == null && !preambleLines.isEmpty()) {
-                        // 首次遇到正式条文前，把前面收集的序言/前言/题注打包为 seq=0 父块，防止如《宪法》序言丢字
-                        LawParentChunk preamble = buildPreambleParent(
-                                lawCode, lawName, version, effectiveDate, expireDate, preambleLines
-                        );
-                        if (preamble != null) {
-                            parents.add(preamble);
-                        }
+                    if (!enteredArticles) {
+                        flushFrontmatter(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                                frontmatterLines, frontmatterSeqCounter, nonArticleLabelDup);
+                        enteredArticles = true;
                     } else if (activeArticleNo != null) {
-                        // 收尾上一条正式法条
                         String body = activeBody.toString().trim();
                         parents.add(buildParent(lawCode, lawName, version, activePart, activeChapter,
                                 activeArticleNo, activeSeq, effectiveDate, expireDate, body));
@@ -253,19 +367,19 @@ public class LawParentChildSplitter {
                     }
                     activeArticleNo = "第" + mainCn + "条" + (subCn != null ? "之" + subCn : "");
                     activeSeq = candidateSeq;
-                    activePart = currentPart;
-                    activeChapter = formatChapterTitle(currentChapter, currentSection);
+                    activePart = formatJoinedTitle(currentPart, currentSubPart);
+                    activeChapter = formatJoinedTitle(currentChapter, currentSection);
                     activeBody = new StringBuilder(line);
-                    lastSeq = candidateSeq;
+                    lastArticleSeq = candidateSeq;
                     continue;
                 }
             }
 
-            // 3) 普通正文行：已进入正式法条则追加到当前条文，否则暂存进前置序言/题注缓冲区
+            // 4) 普通正文行：已进入正式法条追加至当前法条，否则原样保留至“题注与文首”
             if (activeArticleNo != null) {
                 activeBody.append('\n').append(line);
             } else {
-                preambleLines.add(line);
+                frontmatterLines.add(line);
             }
         }
 
@@ -275,126 +389,254 @@ public class LawParentChildSplitter {
                     activeArticleNo, activeSeq, effectiveDate, expireDate, body));
             formalCount++;
             formalChars += countNonWhitespaceLinesChars(body);
+        } else if (inAppendix) {
+            flushAppendixSection(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                    appendixLabel, appendixChapter, appendixLines, lastArticleSeq, appendixSeqCounter, nonArticleLabelDup);
         }
-        return new StatuteParseOutcome(parents, formalCount, formalChars);
-    }
 
-    private LawParentChunk buildPreambleParent(String lawCode,
-                                               String lawName,
-                                               String version,
-                                               String effectiveDate,
-                                               String expireDate,
-                                               List<String> preambleLines) {
-        String label = "题注与说明";
-        List<String> cleaned = new ArrayList<>();
-        for (String line : preambleLines) {
-            if (PREAMBLE_TITLE_LINE.matcher(line).matches()) {
-                label = "序言";
-                continue;
-            }
-            if (FOREWORD_TITLE_LINE.matcher(line).matches()) {
-                label = "前言";
-                continue;
-            }
-            cleaned.add(line);
-        }
-        String text = String.join("\n", cleaned).trim();
-        if (text.isEmpty()) {
-            return null;
-        }
-        return buildParent(lawCode, lawName, version, "", label, label, 0.0, effectiveDate, expireDate, text);
+        return new ParentBuildOutcome(parents, formalCount, formalChars, skippedHeadingChars);
     }
 
     /**
-     * 策略 2：公文/执法指引/裁量基准/会议纪要切片（按中文公文标题树或 500+80 重叠滑窗，绝不被文内引用条号劫持）。
+     * 封存第一条之前的前置内容为统一“题注与文首”（seq=0.0, 0.01...），遵循通用 2000/200 父块上限，不删原文、不猜标题名。
      */
-    private List<LawParentChunk> splitGuidelineParents(String lawCode,
-                                                       String lawName,
-                                                       String version,
-                                                       String effectiveDate,
-                                                       String expireDate,
-                                                       String cleanText) {
+    private void flushFrontmatter(List<LawParentChunk> parents,
+                                  String lawCode,
+                                  String lawName,
+                                  String version,
+                                  String effectiveDate,
+                                  String expireDate,
+                                  List<String> lines,
+                                  int[] seqCounter,
+                                  Map<String, Integer> labelDup) {
+        if (lines.isEmpty()) {
+            return;
+        }
+        String text = String.join("\n", lines).trim();
+        lines.clear();
+        if (text.isEmpty()) {
+            return;
+        }
+        for (String part : capParentSize(text)) {
+            // 始终严格 < 1.0，即便极端 20 万字前导报告（≥100 块）也绝不与第一条（seq=1.0）撞主键
+            int idx = seqCounter[0]++;
+            double seq = idx == 0 ? 0.0 : (idx < 100 ? idx / 100.0 : 0.99 + (idx - 99) / 10000.0);
+            String uniqueLabel = uniqueLabel(FRONTMATTER_LABEL, labelDup);
+            parents.add(buildParent(lawCode, lawName, version, "", "", uniqueLabel, seq, effectiveDate, expireDate, part));
+        }
+    }
+
+    private void flushAppendixSection(List<LawParentChunk> parents,
+                                      String lawCode,
+                                      String lawName,
+                                      String version,
+                                      String effectiveDate,
+                                      String expireDate,
+                                      String baseLabel,
+                                      String chapterTitle,
+                                      List<String> lines,
+                                      double lastArticleSeq,
+                                      int[] appendixSeqCounter,
+                                      Map<String, Integer> labelDup) {
+        String text = String.join("\n", lines).trim();
+        lines.clear();
+        if (text.isEmpty()) {
+            // 极少数仅标题无正文的引用型附件（如“附件一：详见另册”），保留说明防静默丢失
+            if (chapterTitle == null || chapterTitle.isBlank()) {
+                return;
+            }
+            text = chapterTitle;
+        }
+        double baseSeq = Math.floor(lastArticleSeq) + 1.0;
+        for (String part : capParentSize(text)) {
+            double seq = baseSeq + appendixSeqCounter[0];
+            appendixSeqCounter[0]++;
+            String uniqueLabel = uniqueLabel(baseLabel, labelDup);
+            parents.add(buildParent(lawCode, lawName, version, "", chapterTitle, uniqueLabel, seq, effectiveDate, expireDate, part));
+        }
+    }
+
+    private String normalizeAppendixHeading(String line) {
+        String compactPrefix = line.trim()
+                .replaceFirst("^附\\s+([件录表])", "附$1")
+                .replaceFirst("^(附[件录表])\\s+([一二三四五六七八九十0-9]+)", "$1$2");
+        return normalizeHeadingTitle(compactPrefix);
+    }
+
+    private String extractAppendixLabel(String normalizedHeading) {
+        int colonIdx = normalizedHeading.indexOf('：');
+        if (colonIdx < 0) {
+            colonIdx = normalizedHeading.indexOf(':');
+        }
+        String candidate = colonIdx > 0 ? normalizedHeading.substring(0, colonIdx).trim() : normalizedHeading;
+        int spaceIdx = candidate.indexOf(' ');
+        if (spaceIdx > 0 && spaceIdx <= 12) {
+            candidate = candidate.substring(0, spaceIdx).trim();
+        }
+        if (candidate.length() > 30) {
+            candidate = candidate.substring(0, 30);
+        }
+        return candidate.isEmpty() ? "附件" : candidate;
+    }
+
+    // ==================== 策略 2：公文/执法指引 2 级层级标题栈（对标 MarkdownHeaderTextSplitter） ====================
+
+    private ParentBuildOutcome splitGuidelineParents(String lawCode,
+                                                     String lawName,
+                                                     String version,
+                                                     String effectiveDate,
+                                                     String expireDate,
+                                                     String cleanText) {
         List<LawParentChunk> parents = new ArrayList<>();
         if (cleanText == null || cleanText.isBlank()) {
-            return parents;
+            return new ParentBuildOutcome(parents, 0, 0, 0);
         }
+
         String[] lines = cleanText.split("\n");
-        List<String> sectionTitles = new ArrayList<>();
-        List<String> sectionBodies = new ArrayList<>();
-        String currentTitle = "导语与说明";
-        StringBuilder buf = new StringBuilder();
+        String currentH1 = "";
+        String currentH2 = "";
+        String pendingPureHeading = null;
+        int pendingPureLevel = 0;
+
+        List<String> bodyLines = new ArrayList<>();
+        int[] seqCounter = {1};
         boolean sawHeading = false;
+        int skippedHeadingChars = 0;
 
         for (String rawLine : lines) {
             String line = rawLine.trim();
-            if (line.isEmpty() || TOC_ONLY_LINE.matcher(line).matches()) {
+            if (line.isEmpty()) {
                 continue;
             }
-            if (isGuidelineHeading(line)) {
+            if (TOC_ONLY_LINE.matcher(line).matches()) {
+                skippedHeadingChars += line.length();
+                continue;
+            }
+
+            int headingLevel = detectGuidelineHeadingLevel(line);
+            if (headingLevel > 0) {
                 sawHeading = true;
-                if (!buf.isEmpty()) {
-                    sectionTitles.add(currentTitle);
-                    sectionBodies.add(buf.toString().trim());
-                    buf = new StringBuilder();
+                boolean pureHeading = isPureContainerHeading(line);
+
+                if (!bodyLines.isEmpty()) {
+                    emitGuidelineSection(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                            formatJoinedTitle(currentH1, currentH2), bodyLines, seqCounter);
+                } else if (pendingPureHeading != null && headingLevel <= pendingPureLevel) {
+                    // 同级或更高级紧邻出现且无正文（无句号短清单），保留前一条不丢字
+                    bodyLines.add(pendingPureHeading);
+                    emitGuidelineSection(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                            formatJoinedTitle(currentH1, currentH2), bodyLines, seqCounter);
+                    skippedHeadingChars -= pendingPureHeading.length();
                 }
-                currentTitle = line.length() > 40 ? line.substring(0, 40) : line;
+                pendingPureHeading = null;
+                pendingPureLevel = 0;
+
+                String headingTitle = line.length() > 40 ? line.substring(0, 40) : line;
+                if (headingLevel == 1) {
+                    currentH1 = headingTitle;
+                    currentH2 = "";
+                } else {
+                    currentH2 = headingTitle;
+                }
+
+                if (pureHeading) {
+                    pendingPureHeading = line;
+                    pendingPureLevel = headingLevel;
+                    skippedHeadingChars += line.length();
+                } else {
+                    bodyLines.add(line);
+                }
+                continue;
             }
-            if (!buf.isEmpty()) {
-                buf.append('\n');
-            }
-            buf.append(line);
-        }
-        if (!buf.isEmpty()) {
-            sectionTitles.add(currentTitle);
-            sectionBodies.add(buf.toString().trim());
+
+            pendingPureHeading = null;
+            pendingPureLevel = 0;
+            bodyLines.add(line);
         }
 
-        if (!sawHeading || (sectionBodies.size() == 1 && sectionBodies.getFirst().length() > WINDOW_SIZE)) {
-            List<String> windows = slidingWindowSplit(cleanText);
+        if (!bodyLines.isEmpty()) {
+            emitGuidelineSection(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                    formatJoinedTitle(currentH1, currentH2), bodyLines, seqCounter);
+        } else if (pendingPureHeading != null) {
+            bodyLines.add(pendingPureHeading);
+            skippedHeadingChars -= pendingPureHeading.length();
+            emitGuidelineSection(parents, lawCode, lawName, version, effectiveDate, expireDate,
+                    formatJoinedTitle(currentH1, currentH2), bodyLines, seqCounter);
+        }
+
+        if (!sawHeading) {
+            parents.clear();
+            List<String> windows = capParentSize(cleanText.trim());
             for (int i = 0; i < windows.size(); i++) {
                 String label = "第" + (i + 1) + "段";
                 parents.add(buildParent(lawCode, lawName, version, "", "公文正文", label, i + 1, effectiveDate, expireDate, windows.get(i)));
             }
-            return parents;
+            return new ParentBuildOutcome(parents, 0, 0, Math.max(0, skippedHeadingChars));
         }
 
-        int seq = 1;
-        for (int i = 0; i < sectionBodies.size(); i++) {
-            String body = sectionBodies.get(i);
-            String title = sectionTitles.get(i);
-            if (body.length() > WINDOW_SIZE * 2) {
-                List<String> subWindows = slidingWindowSplit(body);
-                for (String subWindow : subWindows) {
-                    String secNo = "第" + seq + "节";
-                    parents.add(buildParent(lawCode, lawName, version, "", title, secNo, seq, effectiveDate, expireDate, subWindow));
-                    seq++;
-                }
-            } else {
-                String secNo = "第" + seq + "节";
-                parents.add(buildParent(lawCode, lawName, version, "", title, secNo, seq, effectiveDate, expireDate, body));
-                seq++;
-            }
-        }
-        return parents;
+        return new ParentBuildOutcome(parents, 0, 0, Math.max(0, skippedHeadingChars));
     }
 
-    /**
-     * 策略 3：裁判文书/指导案例/案件记录切片（按当事人/查明事实/本院认为/裁判结果等法律文书锚点切分，绝不被文内引用法条劫持）。
-     */
-    private List<LawParentChunk> splitCaseParents(String lawCode,
-                                                  String lawName,
-                                                  String version,
-                                                  String effectiveDate,
-                                                  String expireDate,
-                                                  String cleanText) {
+    private void emitGuidelineSection(List<LawParentChunk> parents,
+                                      String lawCode,
+                                      String lawName,
+                                      String version,
+                                      String effectiveDate,
+                                      String expireDate,
+                                      String chapterPath,
+                                      List<String> bodyLines,
+                                      int[] seqCounter) {
+        String body = String.join("\n", bodyLines).trim();
+        bodyLines.clear();
+        if (body.isEmpty()) {
+            return;
+        }
+        String safeChapter = chapterPath.isEmpty() ? "导语与说明" : chapterPath;
+        for (String part : capParentSize(body)) {
+            int seq = seqCounter[0]++;
+            String secNo = "第" + seq + "节";
+            parents.add(buildParent(lawCode, lawName, version, "", safeChapter, secNo, seq, effectiveDate, expireDate, part));
+        }
+    }
+
+    private int detectGuidelineHeadingLevel(String line) {
+        if (GUIDELINE_H1_PATTERN.matcher(line).matches()) {
+            return 1;
+        }
+        if (GUIDELINE_H2_PATTERN.matcher(line).matches()) {
+            return 2;
+        }
+        return 0;
+    }
+
+    private boolean isPureContainerHeading(String line) {
+        if (line.length() > 45) {
+            return false;
+        }
+        char last = line.charAt(line.length() - 1);
+        if (last == '。' || last == '；' || last == '？' || last == '！' || last == '.' || last == ';' || last == '?' || last == '!') {
+            return false;
+        }
+        return !line.contains("。");
+    }
+
+    // ==================== 策略 3：裁判文书/案例阶段感知主锚点 + 统一 2000/200 上限 ====================
+
+    private ParentBuildOutcome splitCaseParents(String lawCode,
+                                                String lawName,
+                                                String version,
+                                                String effectiveDate,
+                                                String expireDate,
+                                                String cleanText) {
         List<LawParentChunk> parents = new ArrayList<>();
         if (cleanText == null || cleanText.isBlank()) {
-            return parents;
+            return new ParentBuildOutcome(parents, 0, 0, 0);
         }
+
         String[] lines = cleanText.split("\n");
         List<String> labels = new ArrayList<>();
         List<String> bodies = new ArrayList<>();
-        String activeLabel = "文书首部与案由";
+        String activeLabel = "文书首部与当事人";
         StringBuilder buf = new StringBuilder();
         boolean sawAnchor = false;
 
@@ -403,7 +645,7 @@ public class LawParentChildSplitter {
             if (line.isEmpty()) {
                 continue;
             }
-            Matcher m = CASE_ANCHOR_PATTERN.matcher(line);
+            Matcher m = CASE_MAJOR_ANCHOR_PATTERN.matcher(line);
             if (m.find()) {
                 sawAnchor = true;
                 if (!buf.isEmpty()) {
@@ -425,12 +667,12 @@ public class LawParentChildSplitter {
         }
 
         if (!sawAnchor) {
-            List<String> windows = slidingWindowSplit(cleanText);
+            List<String> windows = capParentSize(cleanText.trim());
             for (int i = 0; i < windows.size(); i++) {
                 String label = "案例第" + (i + 1) + "段";
                 parents.add(buildParent(lawCode, lawName, version, "", "案情与裁判", label, i + 1, effectiveDate, expireDate, windows.get(i)));
             }
-            return parents;
+            return new ParentBuildOutcome(parents, 0, 0, 0);
         }
 
         int seq = 1;
@@ -438,39 +680,400 @@ public class LawParentChildSplitter {
         for (int i = 0; i < bodies.size(); i++) {
             String baseLabel = labels.get(i);
             String body = bodies.get(i);
-            int dup = labelDupCounter.merge(baseLabel, 1, Integer::sum);
-            String uniqueLabel = dup == 1 ? baseLabel : (baseLabel + "(" + dup + ")");
-            parents.add(buildParent(lawCode, lawName, version, "", uniqueLabel, uniqueLabel, seq, effectiveDate, expireDate, body));
-            seq++;
+            for (String part : capParentSize(body)) {
+                String uniqueLabel = uniqueLabel(baseLabel, labelDupCounter);
+                parents.add(buildParent(lawCode, lawName, version, "", "", uniqueLabel, seq, effectiveDate, expireDate, part));
+                seq++;
+            }
         }
-        return parents;
+        return new ParentBuildOutcome(parents, 0, 0, 0);
     }
 
-    private boolean isGuidelineHeading(String line) {
-        if (line == null || line.isEmpty() || !GUIDELINE_HEADING.matcher(line).find()) {
-            return false;
-        }
-        // 标题行一般较短，或不以句末标点结尾
-        char last = line.charAt(line.length() - 1);
-        if (line.length() <= 45) {
-            return last != '。' && last != '；';
-        }
-        return false;
+    /**
+     * 非正式法条父块统一上限控制：复用核心递归字符切分算法（2000 字目标窗 / 200 字自然重叠）。
+     */
+    private List<String> capParentSize(String text) {
+        return recursiveCharacterSplit(text, PARENT_CHUNK_SIZE, PARENT_CHUNK_OVERLAP);
     }
 
-    private List<String> slidingWindowSplit(String text) {
+    private String uniqueLabel(String baseLabel, Map<String, Integer> counter) {
+        int dup = counter.merge(baseLabel, 1, Integer::sum);
+        return dup == 1 ? baseLabel : (baseLabel + "(" + dup + ")");
+    }
+
+    // ==================== 通用中文递归字符分块与贪心合并算法（父块 2000/200 与子块 450/80 共用底座） ====================
+
+    /**
+     * 业内通用递归字符分块与贪心合并算法（对标 LangChain RecursiveCharacterTextSplitter / RAGFlow Chunk Packing）：
+     * 1) 优先按自然段（\n）切分；单段超限时依次按中英双语标点与空格（{@link #SENTENCE_SEPARATORS}）递归细拆，极端无分隔长串再按字符硬切；
+     * 2) 顺序贪心合并连续短段/短句至目标窗口（chunkSize），窗口满后按 chunkOverlap 保留自然边界重叠上下文；
+     * 3) 首/尾对称极短残余保护：开头或末尾极短片段（&lt; chunkOverlap）在不超过 chunkSize + chunkOverlap 时自动合并（尾段先剥离 overlap 防重复），杜绝孤立碎片。
+     */
+    public static List<String> recursiveCharacterSplit(String text, int chunkSize, int chunkOverlap) {
+        if (text == null || text.isBlank()) {
+            return List.of();
+        }
+        int safeChunkSize = Math.max(1, chunkSize);
+        int safeOverlap = Math.clamp(chunkOverlap, 0, Math.max(0, safeChunkSize / 2));
+        String trimmed = text.trim();
+        if (trimmed.length() <= safeChunkSize) {
+            return List.of(trimmed);
+        }
+
+        List<TextPiece> atomicPieces = new ArrayList<>();
+        for (String rawPara : trimmed.split("\n+")) {
+            String para = rawPara.trim();
+            if (para.isEmpty()) {
+                continue;
+            }
+            if (para.length() <= safeChunkSize) {
+                atomicPieces.add(new TextPiece(para, "\n"));
+            } else {
+                List<TextPiece> subPieces = splitLongParagraphRecursively(para, safeChunkSize, 0);
+                for (int i = 0; i < subPieces.size(); i++) {
+                    TextPiece sp = subPieces.get(i);
+                    // 段末最后一个原子片段改用 "\n" 衔接下一自然段；段内保留原分隔连接符（如中文标点 ""、空格 " "）
+                    String joinAfter = (i == subPieces.size() - 1) ? "\n" : sp.joinAfter();
+                    atomicPieces.add(new TextPiece(sp.text(), joinAfter));
+                }
+            }
+        }
+        if (atomicPieces.isEmpty()) {
+            return List.of();
+        }
+
         List<String> chunks = new ArrayList<>();
-        String compact = text.trim();
-        int step = Math.max(1, WINDOW_SIZE - WINDOW_OVERLAP);
-        for (int start = 0; start < compact.length(); start += step) {
-            int end = Math.min(compact.length(), start + WINDOW_SIZE);
-            chunks.add(compact.substring(start, end));
-            if (end == compact.length()) {
-                break;
+        Deque<TextPiece> window = new ArrayDeque<>();
+        int carriedOverlapPieces = 0;
+        String lastEmittedJoinAfter = "\n";
+
+        for (TextPiece piece : atomicPieces) {
+            if (!window.isEmpty()) {
+                String currentText = renderWindow(window);
+                String joiner = window.getLast().joinAfter();
+                int candidateLen = currentText.length() + joiner.length() + piece.text().length();
+                // 首块对称保护：如“9字短标题 + 448字单段”，若合并后在 chunkSize + chunkOverlap 内直接吸纳，避免吐出孤立短首块
+                boolean tinyLeadingFits = chunks.isEmpty()
+                        && currentText.length() < safeOverlap
+                        && candidateLen <= safeChunkSize + safeOverlap;
+                if (candidateLen > safeChunkSize && !tinyLeadingFits) {
+                    chunks.add(currentText);
+                    lastEmittedJoinAfter = joiner;
+                    while (!window.isEmpty()) {
+                        String overlapCandidate = renderWindow(window);
+                        String tailJoiner = window.getLast().joinAfter();
+                        boolean exceedsOverlap = overlapCandidate.length() > safeOverlap;
+                        boolean blocksNextPiece = overlapCandidate.length() + tailJoiner.length() + piece.text().length() > safeChunkSize;
+                        if (exceedsOverlap || blocksNextPiece) {
+                            window.removeFirst();
+                        } else {
+                            break;
+                        }
+                    }
+                    carriedOverlapPieces = window.size();
+                }
+            }
+            window.addLast(piece);
+        }
+
+        if (!window.isEmpty()) {
+            if (!chunks.isEmpty() && window.size() <= carriedOverlapPieces) {
+                return chunks;
+            }
+            Deque<TextPiece> newTailWindow = new ArrayDeque<>();
+            int skip = carriedOverlapPieces;
+            for (TextPiece tp : window) {
+                if (skip > 0) {
+                    skip--;
+                } else {
+                    newTailWindow.addLast(tp);
+                }
+            }
+            String newTailText = renderWindow(newTailWindow);
+            if (!chunks.isEmpty()
+                    && newTailText.length() < safeOverlap
+                    && chunks.getLast().length() + lastEmittedJoinAfter.length() + newTailText.length() <= safeChunkSize + safeOverlap) {
+                chunks.set(chunks.size() - 1, chunks.getLast() + lastEmittedJoinAfter + newTailText);
+            } else {
+                chunks.add(renderWindow(window));
             }
         }
         return chunks;
     }
+
+    private static List<TextPiece> splitLongParagraphRecursively(String text, int chunkSize, int sepIndex) {
+        if (text.length() <= chunkSize) {
+            return List.of(new TextPiece(text, ""));
+        }
+        if (sepIndex >= SENTENCE_SEPARATORS.length) {
+            List<TextPiece> hard = new ArrayList<>();
+            for (int start = 0; start < text.length(); start += chunkSize) {
+                hard.add(new TextPiece(text.substring(start, Math.min(text.length(), start + chunkSize)), ""));
+            }
+            return hard;
+        }
+        String sep = SENTENCE_SEPARATORS[sepIndex];
+        List<TextPiece> splitParts = splitKeepingDelimiter(text, sep);
+        if (splitParts.size() <= 1) {
+            return splitLongParagraphRecursively(text, chunkSize, sepIndex + 1);
+        }
+        List<TextPiece> result = new ArrayList<>();
+        for (TextPiece part : splitParts) {
+            if (part.text().length() <= chunkSize) {
+                result.add(part);
+            } else {
+                List<TextPiece> nested = splitLongParagraphRecursively(part.text(), chunkSize, sepIndex + 1);
+                for (int i = 0; i < nested.size(); i++) {
+                    TextPiece np = nested.get(i);
+                    String joinAfter = (i == nested.size() - 1) ? part.joinAfter() : np.joinAfter();
+                    result.add(new TextPiece(np.text(), joinAfter));
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 按分隔符拆分为原子片段：非空白分隔符（如“。”“、”）贴附在片段末尾且 joinAfter=""；
+     * 含尾随空白的分隔符（如" "". "）将空格存入 joinAfter=" "，既避免 .trim() 吞掉英文/日期空格，又避免块尾多出尾空格。
+     */
+    private static List<TextPiece> splitKeepingDelimiter(String text, String delimiter) {
+        List<TextPiece> parts = new ArrayList<>();
+        boolean trailingSpace = delimiter.endsWith(" ");
+        String joiner = trailingSpace ? " " : "";
+        int start = 0;
+        int idx;
+        while ((idx = text.indexOf(delimiter, start)) >= 0) {
+            String piece = text.substring(start, idx + delimiter.length()).trim();
+            if (!piece.isEmpty()) {
+                parts.add(new TextPiece(piece, joiner));
+            }
+            start = idx + delimiter.length();
+        }
+        if (start < text.length()) {
+            String tail = text.substring(start).trim();
+            if (!tail.isEmpty()) {
+                parts.add(new TextPiece(tail, ""));
+            }
+        }
+        return parts;
+    }
+
+    private static String renderWindow(Deque<TextPiece> window) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int lastIdx = window.size() - 1;
+        for (TextPiece piece : window) {
+            sb.append(piece.text());
+            if (i < lastIdx) {
+                sb.append(piece.joinAfter());
+            }
+            i++;
+        }
+        return sb.toString();
+    }
+
+    private record TextPiece(String text, String joinAfter) {
+    }
+
+    // ==================== 统一 450/80 子块拆解（正式法条结构化贪心攒批，零碎片特例） ====================
+
+    private record StatuteClause(int clauseNo, String leadIn, List<String> enumItems) {
+        boolean isEnumerated() {
+            return !enumItems.isEmpty();
+        }
+    }
+
+    public List<LawChildChunk> splitParentToChildren(LawParentChunk parent) {
+        List<LawChildChunk> children = new ArrayList<>();
+        String headerPrefix = buildHeaderPrefix(parent);
+        String fullText = parent.getFullText() == null ? "" : parent.getFullText().trim();
+        String bodyWithoutArticleNo = stripLeadingArticleNo(fullText, parent.getArticleNo());
+
+        List<String> paragraphs = new ArrayList<>();
+        for (String rp : bodyWithoutArticleNo.split("\n")) {
+            String p = rp.trim();
+            if (!p.isEmpty()) {
+                paragraphs.add(p);
+            }
+        }
+        if (paragraphs.isEmpty()) {
+            return children;
+        }
+
+        // 1) 所有非正式法条父块（题注与文首、附件、公文、案例、表格记录）：统一走 450/80 递归字符贪心合并
+        if (!isStatuteArticleParent(parent)) {
+            int childSeq = 1;
+            for (String chunk : recursiveCharacterSplit(bodyWithoutArticleNo, CHILD_CHUNK_SIZE, CHILD_CHUNK_OVERLAP)) {
+                children.add(buildChild(parent, childSeq++, headerPrefix + chunk));
+            }
+            return children;
+        }
+
+        // 2) 正式法条唯一长度准则：≤450 字一律保持 1 父 = 1 子（条件、结果、前款、短列举 100% 不分离）
+        if (bodyWithoutArticleNo.length() <= CHILD_CHUNK_SIZE) {
+            children.add(buildChild(parent, 1, headerPrefix + bodyWithoutArticleNo));
+            return children;
+        }
+        if (paragraphs.size() == 1) {
+            int childSeq = 1;
+            for (String sub : recursiveCharacterSplit(bodyWithoutArticleNo, CHILD_CHUNK_SIZE, CHILD_CHUNK_OVERLAP)) {
+                children.add(buildChild(parent, childSeq++, headerPrefix + sub));
+            }
+            return children;
+        }
+
+        // 3) >450 字长法条：先解析为结构化款列表（普通款 / 列举款），仅存在 ≥2 个不同款号才按《立法技术规范》标“第X款：”
+        List<StatuteClause> clauses = parseStatuteClauses(paragraphs);
+        boolean showClauseLabel = clauses.stream().mapToInt(StatuteClause::clauseNo).distinct().count() >= 2;
+        int childSeq = 1;
+        StringBuilder pendingPlainClauses = new StringBuilder();
+
+        for (StatuteClause clause : clauses) {
+            if (clause.isEnumerated()) {
+                childSeq = flushPendingPlainClauses(children, parent, headerPrefix, pendingPlainClauses, childSeq);
+                childSeq = emitEnumeratedClause(children, parent, headerPrefix, clause, showClauseLabel, childSeq);
+                continue;
+            }
+
+            String p = clause.leadIn();
+            String label = showClauseLabel ? buildClauseLabel(clause.clauseNo(), p) : "";
+            String labeledClause = label + p;
+
+            if (labeledClause.length() > CHILD_CHUNK_SIZE + CHILD_CHUNK_OVERLAP) {
+                childSeq = flushPendingPlainClauses(children, parent, headerPrefix, pendingPlainClauses, childSeq);
+                for (String sub : recursiveCharacterSplit(p, CHILD_CHUNK_SIZE, CHILD_CHUNK_OVERLAP)) {
+                    children.add(buildChild(parent, childSeq++, headerPrefix + label + sub));
+                }
+                continue;
+            }
+
+            // 相邻普通款按 450 字贪心合并（极短 <80 字的“前款从重处罚”自动随前款共生，绝不跨列举款错并）
+            if (pendingPlainClauses.isEmpty()) {
+                pendingPlainClauses.append(labeledClause);
+            } else {
+                int mergedLen = pendingPlainClauses.length() + 1 + labeledClause.length();
+                boolean fitsTarget = mergedLen <= CHILD_CHUNK_SIZE;
+                boolean shortFollowUpFits = p.length() < CHILD_CHUNK_OVERLAP && mergedLen <= CHILD_CHUNK_SIZE + CHILD_CHUNK_OVERLAP;
+                if (fitsTarget || shortFollowUpFits) {
+                    pendingPlainClauses.append('\n').append(labeledClause);
+                } else {
+                    childSeq = flushPendingPlainClauses(children, parent, headerPrefix, pendingPlainClauses, childSeq);
+                    pendingPlainClauses.append(labeledClause);
+                }
+            }
+        }
+
+        flushPendingPlainClauses(children, parent, headerPrefix, pendingPlainClauses, childSeq);
+        return children;
+    }
+
+    private List<StatuteClause> parseStatuteClauses(List<String> paragraphs) {
+        List<StatuteClause> clauses = new ArrayList<>();
+        int clauseNo = 0;
+        int i = 0;
+        while (i < paragraphs.size()) {
+            String p = paragraphs.get(i);
+            boolean isEnum = ENUM_ITEM_PATTERN.matcher(p).find();
+            if (isEnum) {
+                List<String> orphanItems = new ArrayList<>();
+                while (i < paragraphs.size() && ENUM_ITEM_PATTERN.matcher(paragraphs.get(i)).find()) {
+                    orphanItems.add(paragraphs.get(i));
+                    i++;
+                }
+                int targetClause = Math.max(1, clauseNo);
+                clauses.add(new StatuteClause(targetClause, "", orphanItems));
+                continue;
+            }
+
+            clauseNo++;
+            boolean nextIsEnum = (i + 1 < paragraphs.size()) && ENUM_ITEM_PATTERN.matcher(paragraphs.get(i + 1)).find();
+            if ((p.endsWith("：") || p.endsWith(":")) && nextIsEnum) {
+                List<String> items = new ArrayList<>();
+                int j = i + 1;
+                while (j < paragraphs.size() && ENUM_ITEM_PATTERN.matcher(paragraphs.get(j)).find()) {
+                    items.add(paragraphs.get(j));
+                    j++;
+                }
+                clauses.add(new StatuteClause(clauseNo, p, items));
+                i = j;
+            } else {
+                clauses.add(new StatuteClause(clauseNo, p, List.of()));
+                i++;
+            }
+        }
+        return clauses;
+    }
+
+    /**
+     * 列举款贪心攒批：同导语下的连续短项按 450 字攒批（每批仅拼 1 次导语），末尾极短项（<80 字）自动回并；
+     * 若单一项本身较长（如 250~300 字）放不下第二项时自然退化为 1 项 1 块，彻底消除 70 字碎片与前缀淹没。
+     */
+    private int emitEnumeratedClause(List<LawChildChunk> children,
+                                     LawParentChunk parent,
+                                     String headerPrefix,
+                                     StatuteClause clause,
+                                     boolean showClauseLabel,
+                                     int childSeq) {
+        String leadIn = clause.leadIn();
+        String labelSample = showClauseLabel ? buildClauseLabel(clause.clauseNo(), leadIn) : "";
+        int fixedOverhead = labelSample.length() + (leadIn.isEmpty() ? 0 : leadIn.length() + 1);
+        int itemBudget = Math.max(150, CHILD_CHUNK_SIZE - fixedOverhead);
+
+        List<String> packedItemBatches = new ArrayList<>();
+        StringBuilder batch = new StringBuilder();
+
+        for (String item : clause.enumItems()) {
+            if (item.length() > itemBudget + CHILD_CHUNK_OVERLAP) {
+                if (!batch.isEmpty()) {
+                    packedItemBatches.add(batch.toString());
+                    batch.setLength(0);
+                }
+                packedItemBatches.addAll(recursiveCharacterSplit(item, itemBudget, CHILD_CHUNK_OVERLAP));
+                continue;
+            }
+            if (batch.isEmpty()) {
+                batch.append(item);
+            } else if (batch.length() + 1 + item.length() <= itemBudget) {
+                batch.append('\n').append(item);
+            } else {
+                packedItemBatches.add(batch.toString());
+                batch.setLength(0);
+                batch.append(item);
+            }
+        }
+        if (!batch.isEmpty()) {
+            String tail = batch.toString();
+            if (!packedItemBatches.isEmpty()
+                    && tail.length() < CHILD_CHUNK_OVERLAP
+                    && packedItemBatches.getLast().length() + 1 + tail.length() <= itemBudget + CHILD_CHUNK_OVERLAP) {
+                packedItemBatches.set(packedItemBatches.size() - 1, packedItemBatches.getLast() + "\n" + tail);
+            } else {
+                packedItemBatches.add(tail);
+            }
+        }
+
+        for (String itemGroup : packedItemBatches) {
+            String content = leadIn.isEmpty() ? itemGroup : (leadIn + "\n" + itemGroup);
+            String label = showClauseLabel ? buildClauseLabel(clause.clauseNo(), content) : "";
+            children.add(buildChild(parent, childSeq++, headerPrefix + label + content));
+        }
+        return childSeq;
+    }
+
+    private int flushPendingPlainClauses(List<LawChildChunk> children,
+                                         LawParentChunk parent,
+                                         String headerPrefix,
+                                         StringBuilder buffer,
+                                         int childSeq) {
+        if (!buffer.isEmpty()) {
+            children.add(buildChild(parent, childSeq++, headerPrefix + buffer));
+            buffer.setLength(0);
+        }
+        return childSeq;
+    }
+
+    // ==================== 父子块构建、审计与中文条号工具 ====================
 
     private LawParentChunk buildParent(String lawCode,
                                        String lawName,
@@ -483,8 +1086,8 @@ public class LawParentChildSplitter {
                                        String expireDate,
                                        String fullText) {
         String seqKey = (articleSeq == Math.floor(articleSeq))
-                ? String.valueOf((int) articleSeq)
-                : String.valueOf(articleSeq).replace('.', '_');
+                ? String.valueOf((long) articleSeq)
+                : BigDecimal.valueOf(articleSeq).stripTrailingZeros().toPlainString().replace('.', '_');
         String parentId = lawCode + "_" + version + "_ART" + seqKey;
         return LawParentChunk.builder()
                 .parentId(parentId)
@@ -501,88 +1104,6 @@ public class LawParentChildSplitter {
                 .expireDate(expireDate)
                 .fullText(fullText)
                 .build();
-    }
-
-    public List<LawChildChunk> splitParentToChildren(LawParentChunk parent) {
-        List<LawChildChunk> children = new ArrayList<>();
-        String headerPrefix = buildHeaderPrefix(parent);
-        String fullText = parent.getFullText() == null ? "" : parent.getFullText().trim();
-        String bodyWithoutArticleNo = stripLeadingArticleNo(fullText, parent.getArticleNo());
-
-        String[] rawParagraphs = bodyWithoutArticleNo.split("\n");
-        List<String> paragraphs = new ArrayList<>();
-        for (String rp : rawParagraphs) {
-            String p = rp.trim();
-            if (!p.isEmpty()) {
-                paragraphs.add(p);
-            }
-        }
-        if (paragraphs.isEmpty()) {
-            return children;
-        }
-
-        // 前置序言（seq==0）或非成文法父块（GUIDELINE / CASE）：不套用立法“第X款”，按自然段 + 超长滑窗拆分
-        if (!isStatuteArticleParent(parent)) {
-            if (fullText.length() <= CHILD_SPLIT_THRESHOLD) {
-                children.add(buildChild(parent, 1, headerPrefix + bodyWithoutArticleNo));
-                return children;
-            }
-            int childSeq = 1;
-            for (String p : paragraphs) {
-                if (p.length() > WINDOW_SIZE) {
-                    for (String win : slidingWindowSplit(p)) {
-                        children.add(buildChild(parent, childSeq++, headerPrefix + win));
-                    }
-                } else {
-                    children.add(buildChild(parent, childSeq++, headerPrefix + p));
-                }
-            }
-            return children;
-        }
-
-        boolean hasEnumItems = paragraphs.stream().anyMatch(p -> ENUM_ITEM_PATTERN.matcher(p).find());
-        boolean shouldSplit = fullText.length() > CHILD_SPLIT_THRESHOLD
-                || (hasEnumItems && fullText.length() > ENUM_SPLIT_THRESHOLD)
-                || (paragraphs.size() >= 3 && fullText.length() > MULTI_CLAUSE_SPLIT_THRESHOLD);
-
-        if (!shouldSplit || paragraphs.size() == 1) {
-            children.add(buildChild(parent, 1, headerPrefix + bodyWithoutArticleNo));
-            return children;
-        }
-
-        // 严格按《立法技术规范》区分「款」与「项」
-        int childSeq = 1;
-        int clauseNo = 0;
-        String activeLeadIn = "";
-        int leadInClauseNo = 0;
-
-        for (int i = 0; i < paragraphs.size(); i++) {
-            String p = paragraphs.get(i);
-            boolean isEnum = ENUM_ITEM_PATTERN.matcher(p).find();
-
-            if (isEnum) {
-                int targetClause = leadInClauseNo > 0 ? leadInClauseNo : Math.max(1, clauseNo);
-                String content = activeLeadIn.isEmpty() ? p : (activeLeadIn + "\n" + p);
-                String label = buildClauseLabel(targetClause, content);
-                children.add(buildChild(parent, childSeq++, headerPrefix + label + content));
-                continue;
-            }
-
-            clauseNo++;
-            boolean nextIsEnum = (i + 1 < paragraphs.size())
-                    && ENUM_ITEM_PATTERN.matcher(paragraphs.get(i + 1)).find();
-            if ((p.endsWith("：") || p.endsWith(":")) && nextIsEnum) {
-                activeLeadIn = p;
-                leadInClauseNo = clauseNo;
-                continue;
-            }
-
-            activeLeadIn = "";
-            leadInClauseNo = 0;
-            String label = buildClauseLabel(clauseNo, p);
-            children.add(buildChild(parent, childSeq++, headerPrefix + label + p));
-        }
-        return children;
     }
 
     private boolean isStatuteArticleParent(LawParentChunk parent) {
@@ -615,12 +1136,19 @@ public class LawParentChildSplitter {
     private String buildHeaderPrefix(LawParentChunk parent) {
         StringBuilder sb = new StringBuilder();
         sb.append('《').append(parent.getLawName()).append('》');
+        String part = parent.getPartTitle() == null ? "" : parent.getPartTitle().trim();
         String ch = parent.getChapterTitle() == null ? "" : parent.getChapterTitle().trim();
         String art = parent.getArticleNo() == null ? "" : parent.getArticleNo().trim();
+        if (!part.isEmpty() && !part.equals(ch) && !part.equals(art)) {
+            sb.append(part).append(' ');
+        }
+        boolean chapterAppended = false;
         if (!ch.isEmpty() && !ch.equals(art)) {
             sb.append(ch).append(' ');
+            chapterAppended = true;
         }
-        if (!art.isEmpty()) {
+        // 若 chapterTitle 已以 articleNo 开头（如 "附件1：行政处罚裁量标准表" 覆盖了 "附件1"），不重复拼接
+        if (!art.isEmpty() && !(chapterAppended && ch.startsWith(art))) {
             sb.append(art).append(' ');
         }
         return sb.toString();
@@ -669,12 +1197,16 @@ public class LawParentChildSplitter {
         return missing;
     }
 
+    /** 仅对正式“第X条”做连续性跳号审计，天然排除题注与文首及后置附件 */
     private List<String> auditMissingArticles(List<LawParentChunk> parents) {
-        return auditMissingArticleSeqs(parents.stream().map(LawParentChunk::getArticleSeq).toList());
+        return auditMissingArticleSeqs(parents.stream()
+                .filter(this::isStatuteArticleParent)
+                .map(LawParentChunk::getArticleSeq)
+                .toList());
     }
 
     private boolean isHeadingLine(Pattern pattern, String line) {
-        if (line == null || line.isEmpty() || !pattern.matcher(line).matches()) {
+        if (line == null || line.isEmpty() || line.length() > 55 || !pattern.matcher(line).matches()) {
             return false;
         }
         char last = line.charAt(line.length() - 1);
@@ -695,47 +1227,29 @@ public class LawParentChildSplitter {
             }
         }
         if (splitIdx < 0) {
-            return trimmed;
+            return trimmed.replaceAll("(?<=[\\u4e00-\\u9fa5])\\s+(?=[\\u4e00-\\u9fa5])", "");
         }
-        String prefix = trimmed.substring(0, splitIdx);
+        String prefix = trimmed.substring(0, splitIdx).replaceAll("(?<=[\\u4e00-\\u9fa5])\\s+(?=[\\u4e00-\\u9fa5])", "");
         String title = trimmed.substring(splitIdx).trim().replaceAll("(?<=[\\u4e00-\\u9fa5])\\s+(?=[\\u4e00-\\u9fa5])", "");
         return title.isEmpty() ? prefix : (prefix + " " + title);
     }
 
-    private String formatChapterTitle(String chapter, String section) {
-        String c = chapter == null ? "" : chapter.trim();
-        String s = section == null ? "" : section.trim();
+    private String formatJoinedTitle(String upper, String lower) {
+        String u = upper == null ? "" : upper.trim();
+        String l = lower == null ? "" : lower.trim();
         String combined;
-        if (!c.isEmpty() && !s.isEmpty()) {
-            combined = c + " / " + s;
+        if (!u.isEmpty() && !l.isEmpty()) {
+            combined = u + " / " + l;
         } else {
-            combined = !c.isEmpty() ? c : s;
+            combined = !u.isEmpty() ? u : l;
         }
         return combined.length() > 250 ? combined.substring(0, 250) : combined;
     }
 
-    private int countBodyChars(String cleanText) {
-        if (cleanText == null || cleanText.isBlank()) {
+    private int countNonWhitespaceLinesChars(String text) {
+        if (text == null || text.isBlank()) {
             return 0;
         }
-        int total = 0;
-        for (String line : cleanText.split("\n")) {
-            String t = line.trim();
-            if (t.isEmpty()
-                    || TOC_ONLY_LINE.matcher(t).matches()
-                    || PREAMBLE_TITLE_LINE.matcher(t).matches()
-                    || FOREWORD_TITLE_LINE.matcher(t).matches()
-                    || isHeadingLine(PART_PATTERN, t)
-                    || isHeadingLine(CHAPTER_PATTERN, t)
-                    || isHeadingLine(SECTION_PATTERN, t)) {
-                continue;
-            }
-            total += t.length();
-        }
-        return total;
-    }
-
-    private int countNonWhitespaceLinesChars(String text) {
         int total = 0;
         for (String line : text.split("\n")) {
             total += line.trim().length();
@@ -743,19 +1257,19 @@ public class LawParentChildSplitter {
         return total;
     }
 
-    private double computeCharLossRate(String cleanText, List<LawParentChunk> parents, boolean statuteStyle) {
+    private double computeCharLossRate(String cleanText, List<LawParentChunk> parents, int skippedHeadingChars) {
         if (cleanText == null || cleanText.isBlank()) {
             return 0.0;
         }
-        int totalBodyChars = statuteStyle ? countBodyChars(cleanText) : countNonWhitespaceLinesChars(cleanText);
-        if (totalBodyChars == 0) {
+        int expectedBodyChars = Math.max(0, countNonWhitespaceLinesChars(cleanText) - Math.max(0, skippedHeadingChars));
+        if (expectedBodyChars == 0) {
             return 0.0;
         }
         int coveredChars = 0;
         for (LawParentChunk p : parents) {
             coveredChars += countNonWhitespaceLinesChars(p.getFullText());
         }
-        double loss = Math.max(0.0, (double) (totalBodyChars - coveredChars) / totalBodyChars) * 100.0;
+        double loss = Math.max(0.0, (double) (expectedBodyChars - coveredChars) / expectedBodyChars) * 100.0;
         return BigDecimal.valueOf(loss).setScale(2, RoundingMode.HALF_UP).doubleValue();
     }
 
@@ -782,7 +1296,8 @@ public class LawParentChildSplitter {
         if (subVal <= 0) {
             return -1.0;
         }
-        double frac = subVal < 10 ? subVal / 10.0 : subVal / 100.0;
+        // 之一~之九保持 0.1~0.9 兼容已有序数；之十及以上映射至 0.901+，避免“之十(0.10)”与“之一(0.1)”碰撞且严格单调
+        double frac = subVal < 10 ? subVal / 10.0 : 0.9 + (subVal - 9) / 1000.0;
         return mainVal + frac;
     }
 

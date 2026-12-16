@@ -616,6 +616,8 @@ public class LawVersionService {
         long activeDocs = docs.stream().filter(d -> STATUS_ACTIVE.equals(d.getStatus())).count();
         long draftDocs = docs.stream().filter(d -> STATUS_DRAFT.equals(d.getStatus())).count();
         long deprecatedDocs = docs.stream().filter(d -> STATUS_DEPRECATED.equals(d.getStatus())).count();
+        long parsingDocs = docs.stream().filter(d -> STATUS_PARSING.equals(d.getStatus())).count();
+        long failedDocs = docs.stream().filter(d -> STATUS_PARSE_FAILED.equals(d.getStatus())).count();
 
         long esParentTotal = countEsDocs(LexGuardConstants.ES_IDX_LAW_PARENT, null);
         long esParentActive = countEsDocs(LexGuardConstants.ES_IDX_LAW_PARENT, STATUS_ACTIVE);
@@ -628,6 +630,8 @@ public class LawVersionService {
         stats.put("mysqlActiveDocs", activeDocs);
         stats.put("mysqlDraftDocs", draftDocs);
         stats.put("mysqlDeprecatedDocs", deprecatedDocs);
+        stats.put("mysqlParsingDocs", parsingDocs);
+        stats.put("mysqlFailedDocs", failedDocs);
         stats.put("esParentTotal", esParentTotal);
         stats.put("esParentActive", esParentActive);
         stats.put("esParentDeprecated", esParentDeprecated);
@@ -681,8 +685,8 @@ public class LawVersionService {
                 seq = existing.isEmpty() ? 1.0 : existing.getLast().getArticleSeq() + 1.0;
             }
             String seqKey = (seq == Math.floor(seq))
-                    ? String.valueOf((int) seq)
-                    : String.valueOf(seq).replace('.', '_');
+                    ? String.valueOf((long) seq)
+                    : BigDecimal.valueOf(seq).stripTrailingZeros().toPlainString().replace('.', '_');
             String newParentId = doc.getLawCode() + "_" + doc.getVersion() + "_ART" + seqKey;
             if (lawParentMapper.selectById(newParentId) != null) {
                 throw new BizException("草稿中已存在同序号条文 " + newParentId + "，请直接编辑该条");
@@ -788,7 +792,9 @@ public class LawVersionService {
                 && parents.stream().anyMatch(p -> LawParentChildSplitter.parseArticleNoLabel(p.getArticleNo()) > 0));
         List<String> missing = statuteAudit
                 ? LawParentChildSplitter.auditMissingArticleSeqs(
-                parents.stream().map(LawParentEntity::getArticleSeq).toList())
+                parents.stream()
+                        .filter(p -> LawParentChildSplitter.parseArticleNoLabel(p.getArticleNo()) > 0)
+                        .map(LawParentEntity::getArticleSeq).toList())
                 : List.of();
         doc.setArticleCount(parents.size());
         doc.setAuditMissingNos(truncateAuditText(String.join(",", missing)));
