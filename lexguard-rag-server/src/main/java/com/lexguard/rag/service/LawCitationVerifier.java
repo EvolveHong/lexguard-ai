@@ -17,13 +17,28 @@ import java.util.regex.Pattern;
 @Component
 public class LawCitationVerifier {
 
+    /** 中文/数字法条号提取正则（兼容“第X条”与“第X条之Y”），用于 Level 2 模糊校验的条号锚定加权 */
     private static final Pattern ARTICLE_NO_PATTERN = Pattern.compile("第[一二三四五六七八九十百千零〇0-9]+条(?:之[一二三四五六七八九十]+)?");
 
+    /**
+     * 在本次 RAG 召回的权威父条文列表中反查校验大模型输出的法条引用片段 {@code legalSource}。
+     * <p>两级匹配策略：
+     * <ol>
+     *   <li>Level 1（{@code EXACT_SUBSTRING}）：去空白标点归一化后做精确子串包含比对；</li>
+     *   <li>Level 2（{@code FUZZY_ANCHOR}）：按滑窗计算编辑距离相似度，若提取的条号与候选父条文一致则叠加 {@code +0.12} 锚定分，
+     *       综合得分 ≥ 0.72 视为通过，容忍模型轻微省略标点或局部措辞微调。</li>
+     * </ol>
+     *
+     * @param legalSource 大模型输出的法条原文/摘要引用
+     * @param ragHits     本次检索召回的现行有效权威父条文列表
+     * @return 反查校验结果（通过时回填权威 parentId、version 与 fullText）
+     */
     public LawCitationVerifyResult verify(String legalSource, List<LawSearchHit> ragHits) {
         if (legalSource == null || legalSource.isBlank() || ragHits == null || ragHits.isEmpty()) {
             return unverified();
         }
         String normSource = TextNormalizeUtil.normalizeCompact(legalSource);
+        // 过短片段（< 4 有效字）信息量不足，容易与任意法条发生偶然子串碰撞，直接判定不通过
         if (normSource.length() < 4) {
             return unverified();
         }
@@ -58,11 +73,16 @@ public class LawCitationVerifier {
         return unverified();
     }
 
+    /** 从引用片段中提取首个出现的“第X条(之Y)”条号，未出现时返回 {@code null} */
     private String extractArticleNo(String text) {
         Matcher m = ARTICLE_NO_PATTERN.matcher(text);
         return m.find() ? m.group() : null;
     }
 
+    /**
+     * 计算短引用片段 {@code query} 在长条文原文 {@code target} 中的最大局部滑窗编辑距离相似度。
+     * <p>窗口大小固定等于 {@code query.length()}，步长取 {@code max(1, qLen / 8)}，在精度与耗时之间取得平衡。
+     */
     private double maxWindowSimilarity(String query, String target) {
         if (query.isEmpty() || target.isEmpty()) {
             return 0.0;
@@ -83,6 +103,7 @@ public class LawCitationVerifier {
         return best;
     }
 
+    /** 构造校验通过结果并回填权威父条文的完整溯源元数据 */
     private LawCitationVerifyResult verified(LawSearchHit hit, String level) {
         return LawCitationVerifyResult.builder()
                 .verified(true)
@@ -96,6 +117,7 @@ public class LawCitationVerifier {
                 .build();
     }
 
+    /** 构造未通过（疑似幻觉引用）校验结果 */
     private LawCitationVerifyResult unverified() {
         return LawCitationVerifyResult.builder().verified(false).matchLevel("NONE").build();
     }

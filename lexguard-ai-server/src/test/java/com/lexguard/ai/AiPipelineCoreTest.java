@@ -19,10 +19,28 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+/**
+ * {@code lexguard-ai-server} 核心确定性算法与 Agent Harness 关键不变式单元测试。
+ * <p>
+ * 全程纯本地运行（无数据库/ES/Redis/真实 LLM 依赖），守护三大高风险基础能力不发生回归：
+ * <ol>
+ *     <li>三层笔录证据定位引擎（精确 / 归一化 / 跨行滑窗编辑距离容错）；</li>
+ *     <li>问答 Agent Harness 工具解析、防幻觉 reminder、微压缩、Loop Guard 与原子单元预算裁剪；</li>
+ *     <li>中文法条编号归一化与确定性会话级法条引用溯源审计（零误报 + 零偷渡）。</li>
+ * </ol>
+ */
 class AiPipelineCoreTest {
 
     private final EvidenceLocateService locateService = new EvidenceLocateService();
 
+    /**
+     * 验证 {@link EvidenceLocateService} 三层降级证据定位的核心不变式：
+     * <ul>
+     *     <li>L1 精确匹配（{@code L1_EXACT}）：同句内原样命中，起止偏移量切片与原文严格一致；</li>
+     *     <li>L1.5 归一化匹配（{@code L1_5_NORMALIZED}）：忽略空格/标点差异命中，且偏移量准确回映到含空格原句区间；</li>
+     *     <li>L2 跨行滑窗编辑距离（{@code L2_SLIDING_EDIT}）：即使模型报废了 {@code qaId} 且引文存在个别错字，也能纠偏回真实行 {@code QA_02}。</li>
+     * </ul>
+     */
     @Test
     void evidenceLocateShouldCoverL1ExactL15NormalizedAndL2SlidingEdit() {
         List<NoteQaVo> lines = List.of(
@@ -48,6 +66,16 @@ class AiPipelineCoreTest {
         assertThat(l2.level()).isEqualTo("L2_SLIDING_EDIT");
     }
 
+    /**
+     * 验证平面二问答 Agent Harness（{@link AgentHarnessSupport} + {@link BudgetAndDisclaimerAdvisor}）五大不变式：
+     * <ol>
+     *     <li>零命中法条结果（含 MCP TextContent 包装壳）自动生成闭卷零幻觉 {@code <system-reminder>}；</li>
+     *     <li>命中法条时提取卡片，且超长历史载荷在微压缩后必含 {@code archived=true}、体积显著缩小且彻底剥离临时 reminder；</li>
+     *     <li>准确区分 ABAC 越权拦截（{@code BLOCKED}）、自由关键词权限静默过滤 0 命中与 {@code searchCases} 命中/0 命中防串案提示；</li>
+     *     <li>Loop Guard 规范签名正确去除空白字符；</li>
+     *     <li>原子单元预算裁剪后必保首条 {@code SystemMessage} 与末条 {@code UserMessage}，且绝不残留孤立 {@code ToolResponseMessage} 或未闭合 {@code AssistantMessage(toolCalls)}。</li>
+     * </ol>
+     */
     @Test
     void agentHarnessShouldAnalyzeResultsCompactMemoryAndEnforceAtomicBudget() {
         ObjectMapper mapper = new ObjectMapper();
@@ -148,6 +176,17 @@ class AiPipelineCoreTest {
         }
     }
 
+    /**
+     * 验证确定性会话级法条引用溯源审计（{@link BudgetAndDisclaimerAdvisor#auditCompliance}）的核心不变式：
+     * <ol>
+     *     <li>中文/阿拉伯法名与条号（含「之一」附条与「第十条」）无硬编码通用归一化为统一键；</li>
+     *     <li>查库命中且引用全部在核验白名单内 -> {@code VERIFIED_LAW}；</li>
+     *     <li>查库 0 命中且如实拒答（即便复述了民警问到的法名条号）-> {@code LAW_UNINDEXED}，零误报红警；</li>
+     *     <li>查库命中但正文夹带未召回的其他条号 -> 精准拦截 {@code UNVERIFIED_CITATION} 并列出越界条文；</li>
+     *     <li>复述前轮已核验法条的对话回顾以及含敏感词的 ABAC 拒答 -> {@code GENERAL}，零误报；</li>
+     *     <li>全会话零查库却凭记忆直接给出法定刑罚幅度 -> 兜底拦截 {@code UNVERIFIED_CITATION}。</li>
+     * </ol>
+     */
     @Test
     void citationGroundingAuditShouldNormalizeChineseArticlesAndEliminateFalseAlarms() {
         BudgetAndDisclaimerAdvisor advisor = new BudgetAndDisclaimerAdvisor();

@@ -1,28 +1,59 @@
 <script setup>
+/**
+ * 模块 2：案件级流式智能问答 & MCP/ABAC 联调视图
+ *
+ * 模块职责：
+ * - 通过 `fetch + ReadableStream` 消费 AI 服务(:8081) 推送的 POST SSE `BlockAssembler` 交错块事件流；
+ * - 将 Markdown 正文块（`text`）与内联可折叠 MCP 工具调用卡片（`tool`）按发生时间顺序原地交错渲染；
+ * - 实现智能贴底滚动跟随（用户上翻历史时不抢占滚动条）、一键通过 Redis RTopic 停止生成、权威法条原文折叠抽屉与确定性合规溯源底栏。
+ *
+ * 对接微服务：
+ * - lexguard-ai-server (:8081)：`POST /api/qa/stream`（流式问答）、`POST /api/qa/stop`（经 RTopic 中断生成）；
+ * - 后端透明链路：AI(:8081) → 纯薄 MCP 网关(:8082) 透传 JWT → BIZ(:8083) ABAC 鉴权与笔录/图谱查询 + RAG(:8084) 现行法条检索。
+ */
 import { reactive, nextTick } from 'vue';
 import { apiJson, authHeaders, resolveApiUrl } from '../api/client';
 import { renderMarkdown } from '../utils/markdown';
 
 defineProps({
+  /** 由 App.vue 传入的当前模拟民警角色文案，用于在标题栏提示生效的 ABAC 身份 */
   roleLabel: { type: String, default: '' }
 });
+/** 问答结束或异常收口后通知父组件刷新顶部 GPU 配额池状态 */
 const emit = defineEmits(['refresh-status']);
 
+// ==================== 会话与流式消息列表状态 ====================
 const qaState = reactive({
+  /** 本页多轮对话会话 ID（随机生成，用于后端隔离多轮对话记忆） */
   sessionId: 'SES_' + Math.random().toString(36).slice(2, 10),
+  /** 当前绑定的焦点案件 ID（留空表示纯法条/程序咨询，不绑定具体案件） */
   caseId: 'C001',
+  /** 底部输入框当前提问草稿 */
   question: '',
+  /** 是否有流式回答正在输出（用于互斥防重发与启用停止按钮） */
   streaming: false,
+  /** 当前活跃流的后端 streamId（用于点击「停止生成」时精确广播 RTopic 取消信号） */
   streamId: '',
+  /** 历史问答消息列表（user 气泡 + ai 交错块时间线消息） */
   messages: []
 });
 
+// ==================== 智能滚动跟随机制 ====================
+/**
+ * 判断问答消息容器是否处于接近底部位置（距底 < 96px）。
+ * 这样在流式吐字期间，若用户主动向上滚动查看历史工具返回或前文，页面不会强行把滚动条拉回底部。
+ */
 function isNearBottom() {
   const box = document.getElementById('qa-scroll-box');
   if (!box) return true;
   return box.scrollHeight - box.scrollTop - box.clientHeight < 96;
 }
 
+/**
+ * 滚动消息容器到底部：
+ * - force=true（用户刚发送新提问时）：无条件贴底；
+ * - force=false（流式增量事件到达时）：仅当用户本就在底部附近才自动跟随。
+ */
 function scrollToBottom(force = false) {
   const shouldScroll = force || isNearBottom();
   if (!shouldScroll) return;
@@ -32,6 +63,8 @@ function scrollToBottom(force = false) {
   });
 }
 
+// ==================== MCP 工具状态与合规底栏样式映射 ====================
+/** MCP 工具执行状态转右上角徽章语义色（RUNNING 蓝 / OK 绿 / EMPTY 琥珀 / BLOCKED|ERROR 红） */
 function toolStatusBadgeClass(status) {
   if (status === 'RUNNING') return 'badge-blue';
   if (status === 'OK') return 'badge-green';
@@ -40,6 +73,7 @@ function toolStatusBadgeClass(status) {
   return 'badge-gray';
 }
 
+/** MCP 工具状态转内联卡片左边框/底色状态类 */
 function toolStatusCardClass(status) {
   if (status === 'RUNNING') return 'status-running';
   if (status === 'OK') return 'status-ok';
@@ -48,6 +82,7 @@ function toolStatusCardClass(status) {
   return '';
 }
 
+/** MCP 工具状态枚举转中文展示文案（直观区分正常命中、未收录与 ABAC 越权拦截） */
 function toolStatusLabel(status) {
   if (status === 'RUNNING') return '执行中...';
   if (status === 'OK') return '命中返回';
@@ -57,6 +92,7 @@ function toolStatusLabel(status) {
   return status || '';
 }
 
+/** 合规溯源底栏等级样式映射（现行法条已核验 / 法典未收录 / 未验证引用告警 / 普通咨询） */
 function complianceBarClass(level) {
   if (level === 'VERIFIED_LAW') return 'level-verified';
   if (level === 'LAW_UNINDEXED') return 'level-unindexed';
@@ -64,6 +100,7 @@ function complianceBarClass(level) {
   return 'level-general';
 }
 
+/** 将工具入参/返回 JSON 字符串格式化为 2 空格缩进，非合法 JSON 时安全原样返回 */
 function prettyJson(str) {
   if (!str) return '';
   try {
@@ -73,6 +110,12 @@ function prettyJson(str) {
   }
 }
 
+// ==================== BlockAssembler 交错块流装配辅助 ====================
+/**
+ * 按后端 `blockId` 查找或按需创建响应式 Markdown 正文块。
+ * 当一轮问答中穿插多次工具调用时，前后多段正文各自拥有独立 `blockId`，
+ * 从而按发生顺序与 `tool` 卡片交错排列，而不是挤在同一个文本框内。
+ */
 function findOrCreateTextBlock(aiMsg, blockId, step) {
   let blk = aiMsg.blocks.find(b => b.type === 'text' && b.blockId === blockId);
   if (!blk) {
@@ -88,34 +131,45 @@ function findOrCreateTextBlock(aiMsg, blockId, step) {
   return blk;
 }
 
+/** 汇总单条 AI 消息中全部正文块的累计字符数，作为流中断或兜底统计的字数来源 */
 function computeTotalChars(aiMsg) {
   return aiMsg.blocks
     .filter(b => b.type === 'text')
     .reduce((acc, b) => acc + (b.content ? b.content.length : 0), 0);
 }
 
+/**
+ * 发起案件级流式智能问答并手动解析 POST SSE `BlockAssembler` 事件流。
+ *
+ * 技术选型说明：
+ * - 不使用原生 `EventSource`，因为问答接口需要 `POST` 提交 JSON 问题体并通过 `Authorization` 请求头传递 JWT；
+ * - 改用 `fetch` + `resp.body.getReader()` + `TextDecoder({ stream: true })` 逐块读取字节流，
+ *   配合行缓冲 `buf` 处理任意 TCP 分片边界，按标准 SSE `event:` / `data:` 协议驱动界面状态机。
+ */
 async function sendQaStream() {
   const q = qaState.question.trim();
   if (!q || qaState.streaming) return;
+
+  // 追加用户气泡与一条运行态 AI 占位消息
   qaState.messages.push({ role: 'user', text: q });
   const startedAt = Date.now();
   const aiMsg = reactive({
     role: 'ai',
     running: true,
     liveStatus: '正在连接智能问答流...',
-    authorizedUser: '',
-    mcpToolsLoaded: null,
-    streamId: '',
-    firstTokenMs: null,
-    totalMs: null,
-    charLength: null,
-    totalSteps: null,
-    toolCallCount: 0,
-    stopped: false,
-    sourcesExpanded: false,
-    blocks: [],
-    retrievedLaws: [],
-    compliance: null
+    authorizedUser: '',      // 后端鉴权通过的民警身份标签
+    mcpToolsLoaded: null,    // 本轮从 8082 MCP 网关发现加载的工具数量
+    streamId: '',            // 本次流式会话 ID
+    firstTokenMs: null,      // 首字/首事件延迟 TTFT（毫秒）
+    totalMs: null,           // 端到端总耗时（毫秒）
+    charLength: null,        // 最终正文总字数
+    totalSteps: null,        // Agent 推理迭代总步数
+    toolCallCount: 0,        // 本轮累计触发的 MCP 工具调用次数
+    stopped: false,          // 是否被用户手动中止
+    sourcesExpanded: false,  // 底部「检索依据」法条原文抽屉展开态
+    blocks: [],              // 按时间顺序交错排布的块序列（type: 'text' | 'tool'）
+    retrievedLaws: [],       // turn_done 附带的权威现行法条原文列表
+    compliance: null         // turn_done 附带的确定性合规溯源结论
   });
   qaState.messages.push(aiMsg);
   qaState.question = '';
@@ -133,6 +187,7 @@ async function sendQaStream() {
         question: q
       })
     });
+    // HTTP 级错误或无流体响应时直接写入提示块并退出
     if (!resp.ok || !resp.body) {
       aiMsg.blocks.push(reactive({
         type: 'text',
@@ -143,8 +198,10 @@ async function sendQaStream() {
       }));
       return;
     }
+
     const reader = resp.body.getReader();
     const decoder = new TextDecoder('utf-8');
+    // 跨分片残余行缓冲，防止单条 SSE JSON 被 TCP 拆包截断
     let buf = '';
     let currentEvent = 'message';
 
@@ -153,6 +210,7 @@ async function sendQaStream() {
       if (done) break;
       buf += decoder.decode(value, { stream: true });
       const lines = buf.split('\n');
+      // 最后一段可能尚未收到换行符，留在 buf 中等待下一个分片拼接
       buf = lines.pop() || '';
       for (const rawLine of lines) {
         const line = rawLine.trimEnd();
@@ -164,12 +222,14 @@ async function sendQaStream() {
           try {
             const obj = JSON.parse(payload);
             if (currentEvent === 'turn_start') {
+              // 1. 回合开始：锁定 streamId（供停止按钮使用）、展示已鉴权民警及已挂载 MCP 工具数
               qaState.streamId = obj.streamId;
               aiMsg.streamId = obj.streamId || '';
               aiMsg.authorizedUser = obj.authorizedUser || '';
               aiMsg.mcpToolsLoaded = obj.mcpToolsLoaded ?? 0;
               aiMsg.liveStatus = '已鉴权，正在分析问题并决策办案工具...';
             } else if (currentEvent === 'block_start') {
+              // 2. 新正文块开启：按 blockId 创建 Markdown 容器并记录首次输出 TTFT
               if (obj.type === 'text') {
                 findOrCreateTextBlock(aiMsg, obj.blockId, obj.step);
                 if (aiMsg.firstTokenMs == null) {
@@ -178,6 +238,7 @@ async function sendQaStream() {
                 aiMsg.liveStatus = '正在流式生成分析...';
               }
             } else if (currentEvent === 'block_delta') {
+              // 3. 正文块增量吐字：按 blockId 追加 Markdown 增量片段
               const blk = findOrCreateTextBlock(aiMsg, obj.blockId, obj.step);
               if (obj.delta) {
                 if (aiMsg.firstTokenMs == null) {
@@ -186,9 +247,11 @@ async function sendQaStream() {
                 blk.content += obj.delta;
               }
             } else if (currentEvent === 'block_stop') {
+              // 4. 正文块收口：移除当前块的流式打字光标样式
               const blk = aiMsg.blocks.find(b => b.type === 'text' && b.blockId === obj.blockId);
               if (blk) blk.streaming = false;
             } else if (currentEvent === 'tool_use_start') {
+              // 5. MCP 工具开始执行：原地追加 RUNNING 态折叠卡片，记录工具名与原始入参 JSON
               if (aiMsg.firstTokenMs == null) {
                 aiMsg.firstTokenMs = Date.now() - startedAt;
               }
@@ -209,6 +272,7 @@ async function sendQaStream() {
                 expanded: false
               }));
             } else if (currentEvent === 'tool_use_result') {
+              // 6. MCP 工具返回：按 blockId 回填状态（OK/EMPTY/BLOCKED/ERROR）、耗时、摘要与完整返回 JSON
               let toolBlk = aiMsg.blocks.find(b => b.type === 'tool' && b.blockId === obj.blockId);
               if (!toolBlk) {
                 toolBlk = reactive({
@@ -233,6 +297,7 @@ async function sendQaStream() {
               toolBlk.rawResult = obj.rawResult || '';
               aiMsg.liveStatus = `工具返回完成（${obj.summary || '完成'}），继续推理...`;
             } else if (currentEvent === 'turn_done') {
+              // 7. 回合终结：冻结全部块、落盘遥测指标、挂载权威法条原文来源与确定性合规底栏
               aiMsg.blocks.forEach(b => { if (b.type === 'text') b.streaming = false; });
               aiMsg.running = false;
               aiMsg.liveStatus = '';
@@ -246,6 +311,7 @@ async function sendQaStream() {
               aiMsg.retrievedLaws = Array.isArray(obj.retrievedLaws) ? obj.retrievedLaws : [];
               aiMsg.compliance = obj.compliance || null;
             } else if (currentEvent === 'error') {
+              // 8. 服务端推送显式异常事件：展示系统提示并结束运行态
               aiMsg.blocks.forEach(b => { if (b.type === 'text') b.streaming = false; });
               aiMsg.running = false;
               aiMsg.liveStatus = '';
@@ -258,8 +324,9 @@ async function sendQaStream() {
               }));
             }
           } catch (_) {
-            // ignore non-json SSE keepalive lines
+            // 忽略心跳保活等非 JSON SSE 数据行
           }
+          // 每次消费事件后执行智能跟随（仅当用户未上翻历史时贴底）
           scrollToBottom(false);
         }
       }
@@ -273,6 +340,7 @@ async function sendQaStream() {
       streaming: false
     }));
   } finally {
+    // 统一收口：确保光标关闭、耗时/字数补齐、释放流式锁并通知顶部栏刷新 GPU 配额余量
     aiMsg.blocks.forEach(b => { if (b.type === 'text') b.streaming = false; });
     aiMsg.running = false;
     aiMsg.liveStatus = '';
@@ -287,6 +355,11 @@ async function sendQaStream() {
   }
 }
 
+/**
+ * 主动停止当前正在进行的流式生成：
+ * 1. 先在本地立即冻结对应 AI 消息光标并打上「已手动停止」徽章，提供零延迟交互反馈；
+ * 2. 调用 8081 `/api/qa/stop` 通过 Redis RTopic 广播取消信号，及时终止后端大模型推理并归还 GPU 配额。
+ */
 async function stopQaStream() {
   if (!qaState.streamId) return;
   const activeMsg = qaState.messages.findLast?.(m => m.role === 'ai' && m.streamId === qaState.streamId);
@@ -307,11 +380,13 @@ async function stopQaStream() {
 
 <template>
   <section class="card">
+    <!-- 顶部标题与当前生效的 ABAC 民警身份 -->
     <div class="card-header">
       <h3 class="card-title">案件级流式智能问答（BlockAssembler 交错块流 + 8082 纯薄 MCP 网关 + 8083 ABAC）</h3>
       <span class="badge badge-blue">当前身份：{{ roleLabel }}</span>
     </div>
 
+    <!-- 焦点案件选择与 5 个典型场景快捷提问按钮 -->
     <div class="toolbar">
       <label class="muted">焦点案件：</label>
       <select class="select" v-model="qaState.caseId">
@@ -326,6 +401,7 @@ async function stopQaStream() {
       <button class="btn btn-sm" @click="qaState.question = '刑事诉讼法292条怎么理解'">示例5: 查法条(Self-Query/拒答)</button>
     </div>
 
+    <!-- 滚动对话容器：支持智能贴底跟随，承载用户气泡与 AI 交错块时间线 -->
     <div class="qa-box" id="qa-scroll-box">
       <div v-for="(m, idx) in qaState.messages" :key="idx" class="qa-msg" :class="m.role">
         <div class="meta-line" style="margin-top:0;">
@@ -428,6 +504,7 @@ async function stopQaStream() {
       </div>
     </div>
 
+    <!-- 底部提问输入框与流式发送 / RTopic 中断控制栏 -->
     <div class="toolbar" style="margin-bottom:0;">
       <input
         class="input"

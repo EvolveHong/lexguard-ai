@@ -29,8 +29,11 @@ import java.util.regex.Pattern;
  */
 public final class HtmlTableFlattener {
 
+    /** PDF 逐页拼接时注入的隐藏分页标记，供跨页断表缝合器识别相邻表格跨越的页边界 */
     public static final String PAGE_BREAK_MARKER = "<!--LEXGUARD_PAGE_BREAK-->";
+    /** 夹在跨页表格之间的孤立页码噪声行（如“第 2 页”“— 5 —”） */
     private static final Pattern PAGE_NUM_NOISE = Pattern.compile("^[-—\\s]*第?\\s*\\d+\\s*页?[-—\\s]*$");
+    /** 快速检测文本中是否包含 HTML 表格标签的预判正则 */
     private static final Pattern TABLE_TAG_PATTERN = Pattern.compile("(?is)<table\\b");
 
     private HtmlTableFlattener() {
@@ -264,6 +267,9 @@ public final class HtmlTableFlattener {
         return out;
     }
 
+    /**
+     * 沿列方向自顶向下拼接多级合并表头（自动去除上下相邻重复的跨行父表头），生成如“处罚标准-拘留”的组合字段名。
+     */
     private static List<String> buildCompositeHeaders(List<List<String>> grid, int startIdx, int headerRowCount, int maxCols) {
         List<String> headers = new ArrayList<>(maxCols);
         for (int c = 0; c < maxCols; c++) {
@@ -279,6 +285,7 @@ public final class HtmlTableFlattener {
         return headers;
     }
 
+    /** 判断某行是否整行横向合并为同一非空文本（通常代表位于表头之上的表题横幅行） */
     private static boolean isBannerRow(List<String> row) {
         String first = row.getFirst();
         if (first.isEmpty()) {
@@ -292,6 +299,10 @@ public final class HtmlTableFlattener {
         return true;
     }
 
+    /**
+     * 判定两张相邻表格是否满足跨页断表拼接条件：
+     * 至少 2 列且列数严格一致，同时续表要么重复了主表首行表头，要么无独立 {@code <thead>}（属于无表头续行）。
+     */
     private static boolean canMergeTables(TableBlock prev, TableBlock curr) {
         if (prev.grid().isEmpty() || curr.grid().isEmpty()) {
             return false;
@@ -305,6 +316,9 @@ public final class HtmlTableFlattener {
         return rowsEqual(prev.grid().getFirst(), curr.grid().getFirst()) || !curr.hasExplicitThead();
     }
 
+    /**
+     * 将跨页续表 {@code curr} 合并到主表 {@code prev} 末尾：若续表顶部完整重复了主表的多级表头则自动跳过防重复输出。
+     */
     private static void mergeInto(TableBlock prev, TableBlock curr) {
         int startRow = 0;
         int prevHeaderRows = Math.min(prev.headerRowCount(), prev.grid().size());
@@ -325,6 +339,7 @@ public final class HtmlTableFlattener {
         }
     }
 
+    /** 逐列比对两行标准化单元格文本是否完全一致 */
     private static boolean rowsEqual(List<String> a, List<String> b) {
         if (a.size() != b.size()) {
             return false;
@@ -337,6 +352,9 @@ public final class HtmlTableFlattener {
         return true;
     }
 
+    /**
+     * 按文档原始顺序递归遍历 Jsoup DOM 容器节点，提取交替排列的普通文本块（{@link TextBlock}）与表格块（{@link TableBlock}）。
+     */
     private static void collectTopLevelBlocks(Element container, List<Block> blocks) {
         for (Node node : container.childNodes()) {
             switch (node) {
@@ -368,11 +386,13 @@ public final class HtmlTableFlattener {
         }
     }
 
+    /** 判断夹在两表之间的文本是否仅为空白或孤立页码噪声（可安全忽略以维持跨页续表相邻性） */
     private static boolean isIgnorableBetweenTables(String text) {
         String trimmed = cleanCell(text);
         return trimmed.isEmpty() || PAGE_NUM_NOISE.matcher(trimmed).matches();
     }
 
+    /** 消费指定逻辑列的纵向跨行延续值，并将剩余跨行数减一（归零时移除） */
     private static String consumeCarry(Map<Integer, SpanCarry> carries, int col) {
         SpanCarry carry = carries.get(col);
         if (carry.remaining() <= 1) {
@@ -383,6 +403,7 @@ public final class HtmlTableFlattener {
         return carry.value();
     }
 
+    /** 将不等宽的原始行列表按最大列数右侧补齐空串并清洗每个单元格，输出标准矩形二维网格 */
     private static List<List<String>> normalizeGrid(List<List<String>> grid) {
         int maxCols = grid.stream().mapToInt(List::size).max().orElse(0);
         List<List<String>> normalized = new ArrayList<>(grid.size());
@@ -396,6 +417,7 @@ public final class HtmlTableFlattener {
         return normalized;
     }
 
+    /** 提取单个 Word 表格单元格内全部非空段落，以中文分号拼接保留多段层级信息 */
     private static String extractDocxCellText(XWPFTableCell cell) {
         List<String> parts = new ArrayList<>();
         for (XWPFParagraph p : cell.getParagraphs()) {
@@ -407,6 +429,7 @@ public final class HtmlTableFlattener {
         return String.join("；", parts);
     }
 
+    /** 解析 HTML {@code rowspan} / {@code colspan} 属性值（缺失或非法时安全回退为 1） */
     private static int parseSpan(String attr) {
         if (attr == null || attr.isBlank()) {
             return 1;
@@ -418,6 +441,7 @@ public final class HtmlTableFlattener {
         }
     }
 
+    /** 清洗单元格/文本行中的不间断空格、全角空格、零宽字符、BOM 及连续空白 */
     private static String cleanCell(String s) {
         if (s == null) {
             return "";
@@ -430,18 +454,23 @@ public final class HtmlTableFlattener {
                 .trim();
     }
 
+    /** HTML {@code rowspan} 向下延续状态（承载文本与剩余待填充行数） */
     private record SpanCarry(String value, int remaining) {
     }
 
+    /** 单张 HTML 表格解析中间结果（矩形网格、表头行数及是否含显式 thead/th 表头） */
     record ParsedTable(List<List<String>> grid, int headerRowCount, boolean hasExplicitThead) {
     }
 
+    /** 文档顶层顺序块密封接口（区分普通正文与结构化表格） */
     private sealed interface Block permits TextBlock, TableBlock {
     }
 
+    /** 普通文本块 */
     private record TextBlock(String text) implements Block {
     }
 
+    /** 可变网格表格块（支持与后续跨页续表原地缝合） */
     private record TableBlock(List<List<String>> grid, int headerRowCount, boolean hasExplicitThead) implements Block {
     }
 }

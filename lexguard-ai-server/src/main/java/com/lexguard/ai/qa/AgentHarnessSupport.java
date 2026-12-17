@@ -18,11 +18,20 @@ import java.util.Map;
  */
 public final class AgentHarnessSupport {
 
+    /** 历史轮次工具返回触发微压缩的字符阈值：低于该长度原文保留，超过则压缩为结构化摘要存根 */
     private static final int MEMORY_COMPACT_THRESHOLD_CHARS = 600;
 
     private AgentHarnessSupport() {
     }
 
+    /**
+     * 单个 MCP 工具原始返回经结构化解析后的结果四元组。
+     *
+     * @param status         前端工具卡片状态码：{@code OK}（命中）、{@code EMPTY}（零命中/未查到）、{@code BLOCKED}（ABAC 越权拦截）、{@code ERROR}（调用异常）
+     * @param summary        供前端工具条一行展示的中文核心摘要
+     * @param systemReminder 紧贴注入下一跳 LLM {@code tool_result} 尾部的防幻觉/防越权强提醒（不入多轮记忆）
+     * @param retrievedLaws  仅当调用 {@code searchActiveLaws} 命中时提取的标准法条卡片列表，用于前端来源展示与会话溯源审计
+     */
     public record ToolResultAnalysis(String status,
                                      String summary,
                                      String systemReminder,
@@ -45,6 +54,7 @@ public final class AgentHarnessSupport {
         return trimmed;
     }
 
+    /** 将工具名映射为前端交错块卡片展示的中文操作标题 */
     public static String toolChineseLabel(String toolName) {
         return switch (shortToolName(toolName)) {
             case "searchCases" -> "检索授权案件目录";
@@ -56,12 +66,14 @@ public final class AgentHarnessSupport {
         };
     }
 
+    /** 判断指定工具是否为现行法条检索工具（用于驱动法条卡片收集与合规溯源审计标记） */
     public static boolean isLawSearchTool(String toolName) {
         return "searchActiveLaws".equals(shortToolName(toolName));
     }
 
     /**
-     * 计算工具调用规范签名，供 Loop Guard 识别同一 Turn 内重复无进展空转调用。
+     * 计算工具调用规范签名（{@code 短名#去空白入参}），供 Loop Guard 识别同一 Turn 内重复无进展空转调用。
+     * 去除入参 JSON 中所有空白字符，避免模型仅因换行/空格格式不同而绕过重复检测。
      */
     public static String toolCallSignature(AssistantMessage.ToolCall tc) {
         if (tc == null) {
@@ -137,9 +149,11 @@ public final class AgentHarnessSupport {
         }
 
         try {
+            // 先剥离 MCP TextContent 外壳数组，再按 JSON 树解析具体业务语义
             String unwrapped = unwrapMcpTextContent(rawOutput, mapper);
             JsonNode root = mapper.readTree(unwrapped);
 
+            // 通用拦截分支 1：下游工具或代理返回显式 error 字段
             if (root.has("error") && !root.path("error").asText("").isBlank()) {
                 String err = root.path("error").asText();
                 return new ToolResultAnalysis(
@@ -150,6 +164,7 @@ public final class AgentHarnessSupport {
                 );
             }
 
+            // 通用拦截分支 2：biz-server ABAC 权限校验拒绝（如跨派出所/非主办人越权查案）
             if (root.has("authorized") && !root.path("authorized").asBoolean(true)) {
                 String msg = root.path("message").asText("权限不足，ABAC 拦截");
                 return new ToolResultAnalysis(
@@ -160,6 +175,7 @@ public final class AgentHarnessSupport {
                 );
             }
 
+            // 通用拦截分支 3：按精确编号查询但目标实体不存在
             if (root.has("found") && !root.path("found").asBoolean(true)) {
                 String msg = root.path("message").asText("未找到指定案件");
                 return new ToolResultAnalysis(
@@ -170,6 +186,7 @@ public final class AgentHarnessSupport {
                 );
             }
 
+            // 分工具语义解析：案件目录检索（防侧信道存在性探测 + 严禁拿无关界面焦点案件顶替）
             if ("searchCases".equals(shortName)) {
                 int count = root.path("cases").isArray() ? root.path("cases").size() : root.path("totalHits").asInt(0);
                 if (count > 0) {
@@ -186,6 +203,7 @@ public final class AgentHarnessSupport {
                 return new ToolResultAnalysis("EMPTY", summary, reminder, List.of());
             }
 
+            // 分工具语义解析：现行法条检索（0 命中注入闭卷零幻觉强拒答红线；命中则提取法条来源卡片）
             if ("searchActiveLaws".equals(shortName)) {
                 int totalHits = root.path("totalHits").asInt(root.path("laws").isArray() ? root.path("laws").size() : 0);
                 String filterNote = root.path("filterNote").asText("").trim();
@@ -216,6 +234,7 @@ public final class AgentHarnessSupport {
                 return new ToolResultAnalysis("OK", summary, reminder, laws);
             }
 
+            // 分工具语义解析：审讯笔录检索（区分命中、ABAC 静默范围过滤 0 命中与常规 0 命中）
             if ("searchCaseNotes".equals(shortName)) {
                 int count = root.path("notes").isArray() ? root.path("notes").size() : root.path("totalHits").asInt(0);
                 String caseName = root.path("caseName").asText("").trim();
@@ -226,6 +245,7 @@ public final class AgentHarnessSupport {
                     return new ToolResultAnalysis("OK", summary, reminder, List.of());
                 }
                 if (!scopeNote.isEmpty()) {
+                    // 自由关键词在 ABAC 权限内静默过滤后 0 命中，提醒模型不得猜测其他单位是否存在该案
                     String summary = "当前权限范围内未命中笔录 (0 条)";
                     String reminder = "本次自由关键词检索已按当前民警 ABAC 权限范围静默过滤且返回 0 条。请如实告知民警在当前权限范围内未查到相关笔录（严禁臆测或暗示其他单位是否存在该案）；如需定向核查具体案件，请提示民警提供准确案件编号（如 C001）。";
                     return new ToolResultAnalysis("EMPTY", summary, reminder, List.of());
@@ -235,6 +255,7 @@ public final class AgentHarnessSupport {
                 return new ToolResultAnalysis("EMPTY", summary, reminder, List.of());
             }
 
+            // 分工具语义解析：涉案人员关系图谱（区分确凿关系与 suspect_same 疑似同人边）
             if ("queryPersonGraph".equals(shortName)) {
                 int count = root.path("relations").isArray() ? root.path("relations").size() : 0;
                 String summary = count > 0 ? ("查到 " + count + " 条图谱关系") : "当前权限范围内未查到关联图谱 (0 条)";
@@ -242,6 +263,7 @@ public final class AgentHarnessSupport {
                 return new ToolResultAnalysis(count > 0 ? "OK" : "EMPTY", summary, reminder, List.of());
             }
 
+            // 分工具语义解析：办案区人员入出区实时状态
             if ("queryPersonZoneStatus".equals(shortName)) {
                 int count = root.path("persons").isArray() ? root.path("persons").size() : 0;
                 String caseName = root.path("caseName").asText("").trim();
@@ -254,6 +276,7 @@ public final class AgentHarnessSupport {
 
             return new ToolResultAnalysis("OK", "工具执行成功", "", List.of());
         } catch (Exception e) {
+            // 非 JSON 纯文本工具返回兜底：压缩空白后截取前 100 字符作为展示摘要
             String compact = rawOutput.replaceAll("\\s+", " ").trim();
             String preview = compact.length() > 100 ? compact.substring(0, 100) + "..." : compact;
             return new ToolResultAnalysis("OK", "返回文本：" + preview, "", List.of());
@@ -297,8 +320,10 @@ public final class AgentHarnessSupport {
         stub.put("summary", analysis == null ? "" : analysis.summary());
 
         try {
+            // 按工具类型保留高信息密度的结构化索引字段，压低后续多轮上下文 Token 占用
             JsonNode root = mapper.readTree(unwrapped);
             if ("searchActiveLaws".equals(shortName) && root.has("laws") && root.get("laws").isArray()) {
+                // 法条结果仅保留《法名》条号(版本) 目录清单，省去冗长全文
                 List<String> lawRefs = new ArrayList<>();
                 for (JsonNode item : root.get("laws")) {
                     lawRefs.add("《" + item.path("lawName").asText("") + "》"
@@ -307,6 +332,7 @@ public final class AgentHarnessSupport {
                 }
                 stub.put("laws", lawRefs);
             } else if ("searchCaseNotes".equals(shortName) && root.has("notes") && root.get("notes").isArray()) {
+                // 笔录结果保留案件元信息及前 6 条命中片段（每条截断至 60 字）
                 if (root.hasNonNull("caseId")) {
                     stub.put("caseId", root.path("caseId").asText(""));
                 }
@@ -326,6 +352,7 @@ public final class AgentHarnessSupport {
                 }
                 stub.put("notesPreview", noteRefs);
             } else {
+                // 其他工具保留前 260 字原始预览作为记忆锚点
                 stub.put("preview", unwrapped.substring(0, 260) + "...");
             }
             return mapper.writeValueAsString(stub);

@@ -195,9 +195,14 @@ public class LawDocParser {
 
     // ==================== 1. DOCX 解析（段落 + 原生表格 + 内嵌图并发解析） ====================
 
+    /** DOCX 内嵌图片待解析任务（记录其在有序内容槽位中的回填位置） */
     private record DocxImageTask(int slotIndex, byte[] imageBytes, String mimeType, String sceneHint) {
     }
 
+    /**
+     * 解析 DOCX 文档：按原始排版顺序抽取段落、展平原生表格并收集 ≥4KB 内嵌图，
+     * 释放 XWPFDocument 内存后并发调用视觉模型回填图片槽位，最后统一剥离纯文本目录块。
+     */
     private ParseOutcome parseDocx(InputStream in) throws IOException {
         // 每个槽位保存一段有序文本行；内嵌图片先占位并在关闭 XWPFDocument 后并发解析回填，缩短 DOM 内存占用时间
         List<List<String>> orderedSlots = new ArrayList<>();
@@ -275,6 +280,7 @@ public class LawDocParser {
         return new ParseOutcome(cleanText, visualSuccess, failedLocations);
     }
 
+    /** 判断 Word 段落是否带有原生目录样式（TOC1 / TOC2 等），是则直接过滤 */
     private boolean isWordTocStyle(XWPFParagraph paragraph) {
         String style = paragraph.getStyle();
         return style != null && style.toUpperCase(Locale.ROOT).startsWith("TOC");
@@ -282,12 +288,21 @@ public class LawDocParser {
 
     // ==================== 2. PDF 三级漏斗解析（跨页去页眉页脚 + 分批并发全量视觉 + 跨页表缝合） ====================
 
+    /** 待渲染的 PDF 视觉解析页描述 */
     private record PdfVisualJob(int pageIndex, String sceneHint) {
     }
 
+    /** 已在主线程安全渲染为 PNG 的单页视觉解析任务 */
     private record RenderedPdfJob(int pageIndex, String sceneHint, byte[] pngBytes) {
     }
 
+    /**
+     * 执行 PDF 四阶段解析流水线：
+     * Pass 1 全页提取带纵向坐标的文本行并动态识别跨页重复页眉/页脚；
+     * Pass 2 过滤页眉/页脚并进行轻量矢量图元预检，定位全部扫描页/表格页/图表页；
+     * Pass 3 分批（每批 8 页）单线程渲染 PNG 并在 {@code visualPageExecutor} 中并发视觉解析（含重试与失败显式记录）；
+     * Pass 4 串联分页符完成跨页 HTML 表格缝合展平、纯文本目录剥离与硬换行语义缝合。
+     */
     private ParseOutcome parsePdf(InputStream in) throws IOException {
         byte[] bytes = in.readAllBytes();
         int renderDpi = Math.clamp(llmProperties.getVisualRenderDpi(), 96, 300);
@@ -391,6 +406,7 @@ public class LawDocParser {
         return "";
     }
 
+    /** 提取 PDF 指定页（1-based）按阅读顺序排列且附带纵向位置占比的文本行列表 */
     private List<PositionedLine> extractPositionedPdfLines(PDDocument document, int oneBasedPage) throws IOException {
         PositionedLineStripper stripper = new PositionedLineStripper();
         stripper.setSortByPosition(true);
@@ -505,6 +521,7 @@ public class LawDocParser {
         }
     }
 
+    /** 将 PDF 单页按目标 DPI 渲染为 RGB PNG 字节数组（需在单线程中调用以保障 PDFBox 线程安全） */
     private byte[] renderPageToPng(PDFRenderer renderer, int pageIndex, int dpi) {
         try {
             BufferedImage img = renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB);
@@ -517,6 +534,7 @@ public class LawDocParser {
         }
     }
 
+    /** 根据单页预检特征拼装供 VLM/Sidecar 与审计日志使用的语义场景提示（如“PDF第3页（含扫描件与表格）”） */
     private String buildPdfSceneHint(int pageNo, PageInspection info) {
         List<String> tags = new ArrayList<>();
         if (info.isScanned()) {
@@ -695,6 +713,7 @@ public class LawDocParser {
         return String.join("\n", stitched);
     }
 
+    /** 统一换行符、逐行清洗并过滤空行/点线目录行/孤立页码行 */
     private List<String> cleanToLines(String raw) {
         if (raw == null || raw.isBlank()) {
             return List.of();
@@ -710,6 +729,7 @@ public class LawDocParser {
         return cleaned;
     }
 
+    /** 将 Word 内嵌图片后缀映射为标准视觉模型可识别的 MIME 类型（忽略 EMF/WMF 等不支持格式） */
     private String resolveImageMime(String ext) {
         if (ext == null) {
             return null;
@@ -781,6 +801,7 @@ public class LawDocParser {
         return !prev.contains("，") && !prev.contains(",") && !prev.contains("。") && !prev.contains("；");
     }
 
+    /** 判断文本行是否以句末终结标点收尾（是则视为自然段结束，断行缝合时不与下一行拼接） */
     private boolean endsWithTerminalPunctuation(String line) {
         if (line.isEmpty()) {
             return true;
@@ -791,6 +812,7 @@ public class LawDocParser {
                 || last == '”' || last == '」';
     }
 
+    /** 清洗单行中的特殊空白符、零宽字符、BOM 并将多连空格压缩为单空格 */
     private String cleanLine(String s) {
         if (s == null) {
             return "";
@@ -810,6 +832,7 @@ public class LawDocParser {
                 && !PAGE_NUM_LINE.matcher(line).matches();
     }
 
+    /** 单页 PDF 轻量矢量预检结果（汇总有效字数、大图数、横竖线与矩形框数量及三类视觉触发标记） */
     record PageInspection(
             int textChars,
             int imageCount,
@@ -820,6 +843,7 @@ public class LawDocParser {
             boolean hasMeaningfulImage,
             boolean hasDenseTable
     ) {
+        /** 命中扫描件、有效大图或密集表格框线任一特征时即需交由视觉版面解析器处理 */
         boolean needsVisual() {
             return isScanned || hasMeaningfulImage || hasDenseTable;
         }
@@ -947,9 +971,11 @@ public class LawDocParser {
         }
     }
 
+    /** 附带页面纵向相对坐标（yRatio ∈ [0, 1]）的单行 PDF 文本 */
     record PositionedLine(String text, float yRatio) {
     }
 
+    /** 动态跨页分析确认的重复页眉与页脚归一化指纹集合 */
     record MarginFilterResult(Set<String> headerKeys, Set<String> footerKeys) {
     }
 

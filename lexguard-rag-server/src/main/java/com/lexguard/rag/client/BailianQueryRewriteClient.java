@@ -27,12 +27,18 @@ import java.util.concurrent.TimeUnit;
 @Component
 public class BailianQueryRewriteClient {
 
+    /** 意图类型：定向查法条（用户明确指定法名/条号，启用 Self-Query 法典过滤与精确条号直查） */
     public static final String QUERY_TYPE_ARTICLE_LOOKUP = "ARTICLE_LOOKUP";
+    /** 意图类型：案情事实检索（口语化案情转法言法语，保持全库开放以防遗漏跨法典条文） */
     public static final String QUERY_TYPE_FACT_SEARCH = "FACT_SEARCH";
+    /** 意图类型：降级兜底（无 Key、模板缺失、4.5s 超时或 JSON 异常时直接回退原问句） */
     public static final String QUERY_TYPE_FALLBACK = "FALLBACK";
+    /** 意图类型：旁路跳过（调用方显式关闭改写开关时由检索服务标记） */
     public static final String QUERY_TYPE_BYPASSED = "BYPASSED";
 
+    /** Nacos Prompt 配置键名 */
     private static final String PROMPT_KEY = "RAG_QUERY_REWRITE";
+    /** 改写单次调用硬超时阈值（4.5 秒），超限立即取消任务并降级不阻塞主检索 */
     private static final long REWRITE_TIMEOUT_MS = 4500L;
 
     private final ChatClient chatClient;
@@ -50,6 +56,15 @@ public class BailianQueryRewriteClient {
         this.objectMapper = objectMapper;
     }
 
+    /**
+     * 检索查询意图分流与忠实改写结果。
+     *
+     * @param queryType       意图分类标签（ARTICLE_LOOKUP / FACT_SEARCH / FALLBACK）
+     * @param targetLawName   抽取的目标法名（已剥离书名号；仅 ARTICLE_LOOKUP 非空）
+     * @param targetArticleNo 抽取的目标中文条号（仅 ARTICLE_LOOKUP 非空）
+     * @param rewrittenQuery  改写后的法律检索查询文本（空结果时自动兜底为 rawQuery）
+     * @param keywords        提取的法律核心检索词列表（供 BM25 2.0x boost 使用）
+     */
     public record RewriteResult(String queryType,
                                 String targetLawName,
                                 String targetArticleNo,
@@ -57,6 +72,14 @@ public class BailianQueryRewriteClient {
                                 List<String> keywords) {
     }
 
+    /**
+     * 调用 qwen-flash（关思考、temperature=0.0）执行法律查询意图分流与忠实改写。
+     * 任何配置缺失、超时或模型输出解析异常均安全降级为 {@code QUERY_TYPE_FALLBACK + rawQuery}。
+     *
+     * @param rawQuery    用户或上游工作流原始查询语句
+     * @param recentTurns 最近多轮对话上下文（用于指代消解，可为空）
+     * @return 结构化改写结果
+     */
     public RewriteResult rewrite(String rawQuery, List<String> recentTurns) {
         if (rawQuery == null || rawQuery.isBlank()) {
             return new RewriteResult(QUERY_TYPE_FALLBACK, "", "", "", List.of());
@@ -65,6 +88,7 @@ public class BailianQueryRewriteClient {
             return new RewriteResult(QUERY_TYPE_FALLBACK, "", "", rawQuery, List.of());
         }
 
+        // 1. 组装最近多轮历史并渲染 Nacos 托管的改写 Prompt 模板
         String historyText = (recentTurns == null || recentTurns.isEmpty())
                 ? "无"
                 : String.join("\n", recentTurns);
@@ -77,6 +101,7 @@ public class BailianQueryRewriteClient {
             return new RewriteResult(QUERY_TYPE_FALLBACK, "", "", rawQuery, List.of());
         }
 
+        // 2. 轻量模型参数：温度置 0 保确定性，显式关闭思考模式压低首字延迟
         OpenAiChatOptions options = OpenAiChatOptions.builder()
                 .model(props.getLightModel())
                 .temperature(0.0)
@@ -84,6 +109,7 @@ public class BailianQueryRewriteClient {
                 .extraBody(Map.of("enable_thinking", false))
                 .build();
 
+        // 3. 异步提交并施加 4.5s 硬超时保护，超时中断并无缝回退原问句
         CompletableFuture<String> future = CompletableFuture.supplyAsync(() ->
                 chatClient.prompt()
                         .options(options)
@@ -102,6 +128,10 @@ public class BailianQueryRewriteClient {
         }
     }
 
+    /**
+     * 解析模型返回的 JSON 改写载荷，实施硬边界守卫：
+     * 自动剥离 Markdown 代码围栏，且仅当意图为 {@code ARTICLE_LOOKUP} 时放行法名与条号抽取结果。
+     */
     public static RewriteResult parseResponse(String rawQuery, String modelContent, ObjectMapper mapper) throws Exception {
         String cleaned = stripCodeFence(modelContent);
         JsonNode parsed = mapper.readTree(cleaned);
@@ -132,6 +162,7 @@ public class BailianQueryRewriteClient {
         );
     }
 
+    /** 去除法名外层的中文书名号《》与首尾空白，便于后续与法规目录做边界对齐 */
     private static String stripBookQuotes(String name) {
         if (name == null) {
             return "";
@@ -139,6 +170,7 @@ public class BailianQueryRewriteClient {
         return name.replace("《", "").replace("》", "").trim();
     }
 
+    /** 归一化模型输出的 queryType：非明确 ARTICLE_LOOKUP 一律归为 FACT_SEARCH，防止未知枚举触发误过滤 */
     private static String normalizeQueryType(String rawType) {
         if (rawType == null || rawType.isBlank()) {
             return QUERY_TYPE_FACT_SEARCH;
@@ -150,6 +182,7 @@ public class BailianQueryRewriteClient {
         return QUERY_TYPE_FACT_SEARCH;
     }
 
+    /** 剥离模型偶发包裹在 JSON 外的 ```json ... ``` 代码围栏 */
     private static String stripCodeFence(String s) {
         if (s == null) {
             return "";

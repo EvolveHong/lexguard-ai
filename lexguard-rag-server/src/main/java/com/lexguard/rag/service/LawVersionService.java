@@ -30,6 +30,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.annotation.Nonnull;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -57,14 +58,20 @@ import java.util.concurrent.RejectedExecutionException;
 @Service
 public class LawVersionService {
 
+    /** 状态常量：已异步受理，正在后台线程池执行文档解析、分类与切片 */
     public static final String STATUS_PARSING = "PARSING";
+    /** 状态常量：后台解析失败、正文为空、队列满拒收或服务重启中断 */
     public static final String STATUS_PARSE_FAILED = "PARSE_FAILED";
+    /** 状态常量：解析切片完成，等待人工审校/编辑的草稿态（尚未入 ES） */
     public static final String STATUS_DRAFT = "DRAFT";
+    /** 状态常量：已发布上线并同步 ES，参与现行有效法规检索 */
     public static final String STATUS_ACTIVE = "ACTIVE";
+    /** 状态常量：已被新版替代或自然到期，软标废止退出检索 */
     public static final String STATUS_DEPRECATED = "DEPRECATED";
 
     /** 未进入 ES 索引的前置状态集合（删除时无需清理 ES，也无需强制确认） */
     private static final Set<String> NON_INDEXED_STATUSES = Set.of(STATUS_DRAFT, STATUS_PARSING, STATUS_PARSE_FAILED);
+    /** 审计摘要列（audit_missing_nos）最大写入字符长度，防止超长异常消息撑爆字段 */
     private static final int MAX_AUDIT_MSG_LEN = 480;
 
     private final LawDocMapper lawDocMapper;
@@ -77,6 +84,10 @@ public class LawVersionService {
     private final TransactionTemplate transactionTemplate;
     private final Executor lawParseExecutor;
 
+    /**
+     * 注入编程式 {@link TransactionTemplate} 与文档级独立线程池 {@code lawParseExecutor}，
+     * 保证 PARSING 占位记录提交后再投递异步任务，并实现文档解析池与视觉单页池物理隔离。
+     */
     public LawVersionService(LawDocMapper lawDocMapper,
                              LawParentMapper lawParentMapper,
                              LawDocParser lawDocParser,
@@ -154,6 +165,7 @@ public class LawVersionService {
                 if (STATUS_PARSING.equals(existing.getStatus())) {
                     throw new BizException("版本 " + lawCode + "@" + version + " 正在后台解析中，请稍候完成后再操作");
                 }
+                // 允许 DRAFT / PARSE_FAILED 同版本号直接覆盖重传：先清理旧草稿父条文与主记录
                 lawParentMapper.delete(new LambdaQueryWrapper<LawParentEntity>()
                         .eq(LawParentEntity::getLawCode, lawCode)
                         .eq(LawParentEntity::getVersion, version));
@@ -255,20 +267,7 @@ public class LawVersionService {
                         .eq(LawParentEntity::getLawCode, lawCode)
                         .eq(LawParentEntity::getVersion, version));
                 for (LawParentChunk p : report.getParents()) {
-                    LawParentEntity entity = new LawParentEntity();
-                    entity.setParentId(p.getParentId());
-                    entity.setLawCode(p.getLawCode());
-                    entity.setLawName(p.getLawName());
-                    entity.setVersion(p.getVersion());
-                    entity.setPartTitle(p.getPartTitle());
-                    entity.setChapterTitle(p.getChapterTitle());
-                    entity.setArticleNo(p.getArticleNo());
-                    entity.setArticleSeq(p.getArticleSeq());
-                    entity.setArticleHash(p.getArticleHash());
-                    entity.setStatus(STATUS_DRAFT);
-                    entity.setEffectiveDate(eff);
-                    entity.setExpireDate(exp);
-                    entity.setFullText(p.getFullText());
+                    LawParentEntity entity = createEntity(eff, exp, p);
                     lawParentMapper.insert(entity);
                 }
                 current.setDocType(report.getDocType());
@@ -295,6 +294,30 @@ public class LawVersionService {
         }
     }
 
+    /** 将切片器产出的父块模型转换为待落库的 MySQL {@code DRAFT} 父条文实体 */
+    @Nonnull
+    private static LawParentEntity createEntity(LocalDate eff, LocalDate exp, LawParentChunk p) {
+        LawParentEntity entity = new LawParentEntity();
+        entity.setParentId(p.getParentId());
+        entity.setLawCode(p.getLawCode());
+        entity.setLawName(p.getLawName());
+        entity.setVersion(p.getVersion());
+        entity.setPartTitle(p.getPartTitle());
+        entity.setChapterTitle(p.getChapterTitle());
+        entity.setArticleNo(p.getArticleNo());
+        entity.setArticleSeq(p.getArticleSeq());
+        entity.setArticleHash(p.getArticleHash());
+        entity.setStatus(STATUS_DRAFT);
+        entity.setEffectiveDate(eff);
+        entity.setExpireDate(exp);
+        entity.setFullText(p.getFullText());
+        return entity;
+    }
+
+    /**
+     * 以状态条件更新（CAS）将 {@code PARSING} 记录翻转为 {@code PARSE_FAILED} 并写入截断后的失败原因，
+     * 避免并发删除或状态已前进时发生脏覆盖。
+     */
     private void markParseFailed(Long docId, String reason) {
         try {
             // 仅允许从 PARSING 态流转为 PARSE_FAILED，防止延迟异常覆盖已变更状态
@@ -308,6 +331,7 @@ public class LawVersionService {
         }
     }
 
+    /** 汇总切片漏条清单与视觉解析降级页清单，组装单列审计提示文本 */
     private String composeAuditSummary(List<String> missingArticleNos, List<String> visualFailedLocations) {
         List<String> parts = new ArrayList<>();
         if (missingArticleNos != null && !missingArticleNos.isEmpty()) {
@@ -319,6 +343,7 @@ public class LawVersionService {
         return truncateAuditText(String.join("；", parts));
     }
 
+    /** 截断超长审计/错误摘要至 {@value #MAX_AUDIT_MSG_LEN} 字符以内，保障数据库字段安全写入 */
     private String truncateAuditText(String text) {
         if (text == null) {
             return "";
@@ -329,6 +354,19 @@ public class LawVersionService {
                 : trimmed.substring(0, MAX_AUDIT_MSG_LEN - 3) + "...";
     }
 
+    /**
+     * 将 {@code DRAFT} 草稿版本正式发布为现行有效（{@code ACTIVE}）版本，实现零空窗切换与增量向量复用：
+     * <ol>
+     *   <li>拉取同 {@code lawCode} 旧 {@code ACTIVE} 条文做 {@code articleHash} 增量 Diff：哈希一致直接复用 ES 旧子块及 1024 维向量（0 重算）；</li>
+     *   <li>仅对新增或修订条文重新拆分子块并批量调用百炼 Embedding 向量化；</li>
+     *   <li>先以 {@code DRAFT} 态写入 ES 父子索引（{@code refresh=false}），再批量切换为 {@code ACTIVE}（{@code refresh=true}），消除上线切换检索盲窗；</li>
+     *   <li>将旧版本 ES 与 MySQL 记录软标记为 {@code DEPRECATED}，{@code expire_date} 自动置为新版生效前一日；</li>
+     *   <li>最后同步更新 MySQL 新版主表与父条文表为 {@code ACTIVE} 并回填发布时间。</li>
+     * </ol>
+     *
+     * @param docId 待发布草稿文档 ID
+     * @return 发布统计结果（复用条文数、重算向量条文数、旧版废止文档数）
+     */
     @Transactional(rollbackFor = Exception.class)
     public LawPublishResult publishVersion(Long docId) throws IOException {
         LawDocEntity draftDoc = lawDocMapper.selectById(docId);
@@ -511,11 +549,13 @@ public class LawVersionService {
         }
     }
 
+    /** 查询全部法律文档版本记录（按创建时间倒序） */
     public List<LawDocEntity> listLawDocs() {
         return lawDocMapper.selectList(new LambdaQueryWrapper<LawDocEntity>()
                 .orderByDesc(LawDocEntity::getCreateTime));
     }
 
+    /** 按数值条号升序查询指定文档版本在 MySQL 中的全部父条文 */
     public List<LawParentEntity> previewParents(Long docId) {
         LawDocEntity doc = lawDocMapper.selectById(docId);
         if (doc == null) {
@@ -658,6 +698,7 @@ public class LawVersionService {
         String cleanNo = articleNo.trim();
         String cleanBody = fullText.trim();
         if (parentId != null && !parentId.isBlank()) {
+            // 分支 A：更新草稿中已有父条文并重算正文 MD5
             LawParentEntity existing = lawParentMapper.selectById(parentId);
             if (existing == null || !doc.getLawCode().equals(existing.getLawCode())
                     || !doc.getVersion().equals(existing.getVersion())) {
@@ -677,6 +718,7 @@ public class LawVersionService {
             existing.setArticleHash(PiiMaskUtil.md5Hex(cleanBody));
             lawParentMapper.updateById(existing);
         } else {
+            // 分支 B：人工补录漏切条文（自动推导排序序号并按 {lawCode}_{version}_ART{seq} 生成 parentId）
             double seq = (articleSeq != null && articleSeq >= 0)
                     ? articleSeq
                     : LawParentChildSplitter.parseArticleNoLabel(cleanNo);
@@ -712,6 +754,9 @@ public class LawVersionService {
         return inspectDocChunks(docId);
     }
 
+    /**
+     * 删除草稿态下的指定父条文，并立即重算该草稿版本的条文总数与漏条审计摘要。
+     */
     @Transactional(rollbackFor = Exception.class)
     public Map<String, Object> deleteDraftParent(Long docId, String parentId) {
         LawDocEntity doc = requireDraftDoc(docId);
@@ -771,6 +816,7 @@ public class LawVersionService {
         return result;
     }
 
+    /** 校验文档存在且处于 {@code DRAFT} 草稿态，否则阻断写操作以守卫已发布版本的不可变性 */
     private LawDocEntity requireDraftDoc(Long docId) {
         LawDocEntity doc = lawDocMapper.selectById(docId);
         if (doc == null) {
@@ -782,6 +828,9 @@ public class LawVersionService {
         return doc;
     }
 
+    /**
+     * 在草稿条文增删改后重算父条文数量与连续条号漏条审计结果（仅对成文法及含正式条号的司法解释启用漏条检查）。
+     */
     private void recomputeDraftAudit(LawDocEntity doc) {
         List<LawParentEntity> parents = lawParentMapper.selectList(new LambdaQueryWrapper<LawParentEntity>()
                 .eq(LawParentEntity::getLawCode, doc.getLawCode())
@@ -801,10 +850,12 @@ public class LawVersionService {
         lawDocMapper.updateById(doc);
     }
 
+    /** 按子块 ID 后缀 {@code _C{n}} 的数值序号升序比较，避免字典序下 _C10 排在 _C2 之前 */
     private int compareChildId(String a, String b) {
         return Integer.compare(extractChildSeq(a), extractChildSeq(b));
     }
 
+    /** 从 {@code {parentId}_C{n}} 中解析子块数值序号，格式异常时安全回退 0 */
     private int extractChildSeq(String childId) {
         if (childId == null) {
             return 0;
@@ -820,6 +871,7 @@ public class LawVersionService {
         }
     }
 
+    /** 按法规编码与版本号从 ES {@code lg_law_child} 批量拉取真实子块并按 {@code parentId} 分组，供切片透视接口使用 */
     private Map<String, List<LawChildChunk>> loadEsChildrenByVersion(String lawCode, String version) {
         Map<String, List<LawChildChunk>> grouped = new HashMap<>();
         try {
@@ -843,6 +895,7 @@ public class LawVersionService {
         return grouped;
     }
 
+    /** 统计 ES 指定索引（可选按 {@code status} 过滤）的文档总数；ES 暂不可达时返回 0 */
     private long countEsDocs(String index, String status) {
         try {
             var resp = esClient.count(c -> {
@@ -858,6 +911,7 @@ public class LawVersionService {
         }
     }
 
+    /** 按旧版 {@code parentId} 加载 ES 中已带有效向量的子块列表，用于增量发布时 0 成本复用旧向量 */
     private List<LawChildChunk> loadEsChildrenByParentId(String parentId) throws IOException {
         SearchResponse<LawChildChunk> resp = esClient.search(s -> s
                         .index(LexGuardConstants.ES_IDX_LAW_CHILD)
@@ -873,6 +927,10 @@ public class LawVersionService {
         return list;
     }
 
+    /**
+     * 通过 ES {@code updateByQuery} 将同 {@code lawCode} 下所有非新版本的旧 {@code ACTIVE} 父子文档批量软标为 {@code DEPRECATED}，
+     * 并回写 {@code expire_date} 为新版生效前一日（立即 {@code refresh=true} 使旧版退出检索）。
+     */
     private int deprecateOldVersionsInEs(String lawCode, String newVersion, String expireDateStr) throws IOException {
         var resp = esClient.updateByQuery(u -> u
                 .index(LexGuardConstants.ES_IDX_LAW_PARENT, LexGuardConstants.ES_IDX_LAW_CHILD)
@@ -888,6 +946,7 @@ public class LawVersionService {
         return resp.updated() == null ? 0 : resp.updated().intValue();
     }
 
+    /** 批量写入/覆盖 ES 父条文索引 {@code lg_law_parent}，存在任意失败项时抛出异常触发发布事务回滚 */
     private void bulkIndexParents(List<LawParentChunk> parents, Refresh refresh) throws IOException {
         BulkRequest.Builder br = new BulkRequest.Builder().refresh(refresh);
         for (LawParentChunk p : parents) {
@@ -902,6 +961,7 @@ public class LawVersionService {
         }
     }
 
+    /** 批量写入/覆盖 ES 子检索块索引 {@code lg_law_child}，存在任意失败项时抛出异常触发发布事务回滚 */
     private void bulkIndexChildren(List<LawChildChunk> children, Refresh refresh) throws IOException {
         BulkRequest.Builder br = new BulkRequest.Builder().refresh(refresh);
         for (LawChildChunk c : children) {
@@ -916,6 +976,7 @@ public class LawVersionService {
         }
     }
 
+    /** 将 MySQL 父条文实体转换为 {@code DRAFT} 初始状态的 ES 父块模型（用于发布准备与草稿切片预览） */
     private LawParentChunk toDraftParentChunk(LawParentEntity e) {
         return LawParentChunk.builder()
                 .parentId(e.getParentId())

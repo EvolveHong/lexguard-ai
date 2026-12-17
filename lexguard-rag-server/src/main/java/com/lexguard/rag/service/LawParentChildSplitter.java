@@ -113,6 +113,20 @@ public class LawParentChildSplitter {
         CN_DIGIT.put('九', 9);
     }
 
+    /**
+     * 法律文档父子切片总入口：
+     * 按 {@code docType} 路由到对应父块构建策略（成文法 / 司法解释覆盖率自适应 / 公文 2 级标题栈 / 裁判文书主锚点），
+     * 随后将全部父块按统一 450/80 尺度拆解为带上下文前缀的检索子块，并输出漏条审计与字符损耗率报告。
+     *
+     * @param lawCode       法规业务编码
+     * @param lawName       法规正式名称
+     * @param version       版本号
+     * @param docType       文档类型策略（STATUTE / INTERPRETATION / GUIDELINE / CASE）
+     * @param effectiveDate 生效日期（yyyy-MM-dd）
+     * @param expireDate    失效日期（为空默认 9999-12-31）
+     * @param cleanText     清洗后的文档正文
+     * @return 包含父块、子块、漏条列表与字符损耗率的完整切片报告
+     */
     public LawSplitReport split(String lawCode,
                                 String lawName,
                                 String version,
@@ -185,6 +199,7 @@ public class LawParentChildSplitter {
                 .build();
     }
 
+    /** 将外部传入的 docType 别名归一化为四大标准策略常量（缺省回退 {@link #TYPE_STATUTE}） */
     private String normalizeDocType(String raw) {
         if (raw == null || raw.isBlank()) {
             return TYPE_STATUTE;
@@ -197,6 +212,7 @@ public class LawParentChildSplitter {
         };
     }
 
+    /** 父块构建阶段内部输出（含父块列表、正式条文统计与已吸收为元数据的结构标题字数，供损耗率与覆盖率计算） */
     private record ParentBuildOutcome(
             List<LawParentChunk> parents,
             int formalArticleCount,
@@ -207,6 +223,11 @@ public class LawParentChildSplitter {
 
     // ==================== 策略 1：成文法状态机（题注与文首 / 正式条文 / 后置附件） ====================
 
+    /**
+     * 成文法父块切分状态机：
+     * 维护 4 级标题栈（编/分编/章/节）与单调递增正式条号校验（防条文内引用误切），
+     * 第一条之前完整保留为“题注与文首”，最后一条之后的附件/附录/附表独立切分不吞入末条。
+     */
     private ParentBuildOutcome splitStatuteParents(String lawCode,
                                                    String lawName,
                                                    String version,
@@ -426,6 +447,7 @@ public class LawParentChildSplitter {
         }
     }
 
+    /** 封存最后一条之后的单个附件/附录/附表父块，按通用 2000/200 上限拆分并顺延排序序号 */
     private void flushAppendixSection(List<LawParentChunk> parents,
                                       String lawCode,
                                       String lawName,
@@ -456,6 +478,7 @@ public class LawParentChildSplitter {
         }
     }
 
+    /** 规范化附件标题（压缩“附 件 1”等拉宽空格为“附件1”） */
     private String normalizeAppendixHeading(String line) {
         String compactPrefix = line.trim()
                 .replaceFirst("^附\\s+([件录表])", "附$1")
@@ -463,6 +486,7 @@ public class LawParentChildSplitter {
         return normalizeHeadingTitle(compactPrefix);
     }
 
+    /** 从规范化附件标题中提取紧凑短标签（如由“附件1：行政处罚裁量标准表”提取“附件1”）作为 articleNo */
     private String extractAppendixLabel(String normalizedHeading) {
         int colonIdx = normalizedHeading.indexOf('：');
         if (colonIdx < 0) {
@@ -481,6 +505,10 @@ public class LawParentChildSplitter {
 
     // ==================== 策略 2：公文/执法指引 2 级层级标题栈（对标 MarkdownHeaderTextSplitter） ====================
 
+    /**
+     * 公文/执法指引/裁量基准父块切分器：
+     * 按 GB/T 9704 2 级标题栈（{@code 一、} 与 {@code （一）}）维护上位路径，跳过空壳纯容器父块并在无标题时自动退化为 2000/200 滑窗分段。
+     */
     private ParentBuildOutcome splitGuidelineParents(String lawCode,
                                                      String lawName,
                                                      String version,
@@ -577,6 +605,7 @@ public class LawParentChildSplitter {
         return new ParentBuildOutcome(parents, 0, 0, Math.max(0, skippedHeadingChars));
     }
 
+    /** 输出单个公文逻辑节父块（超 2000 字自动按通用上限拆分，并挂接当前上位章节路径） */
     private void emitGuidelineSection(List<LawParentChunk> parents,
                                       String lawCode,
                                       String lawName,
@@ -599,6 +628,7 @@ public class LawParentChildSplitter {
         }
     }
 
+    /** 识别公文标题层级（1=一级“一、”，2=二级“（一）”，0=普通正文行） */
     private int detectGuidelineHeadingLevel(String line) {
         if (GUIDELINE_H1_PATTERN.matcher(line).matches()) {
             return 1;
@@ -609,6 +639,7 @@ public class LawParentChildSplitter {
         return 0;
     }
 
+    /** 判断某公文标题行是否为不含正文的纯容器短标题（长度 ≤45 且无句末标点或句内句号） */
     private boolean isPureContainerHeading(String line) {
         if (line.length() > 45) {
             return false;
@@ -622,6 +653,11 @@ public class LawParentChildSplitter {
 
     // ==================== 策略 3：裁判文书/案例阶段感知主锚点 + 统一 2000/200 上限 ====================
 
+    /**
+     * 裁判文书与指导案例父块切分器：
+     * 仅按“经审理查明 / 本院认为 / 判决如下 / 【裁判要点】”等主结构锚点分段，
+     * 避免被文书正文引用的法条或高频“被告人辩称”误切，每节受 2000/200 上限保护防撑爆上下文。
+     */
     private ParentBuildOutcome splitCaseParents(String lawCode,
                                                 String lawName,
                                                 String version,
@@ -696,6 +732,7 @@ public class LawParentChildSplitter {
         return recursiveCharacterSplit(text, PARENT_CHUNK_SIZE, PARENT_CHUNK_OVERLAP);
     }
 
+    /** 为因超长拆分而重名的非正式法条标签自动追加序号后缀（如“题注与文首(2)”、“经审理查明(2)”） */
     private String uniqueLabel(String baseLabel, Map<String, Integer> counter) {
         int dup = counter.merge(baseLabel, 1, Integer::sum);
         return dup == 1 ? baseLabel : (baseLabel + "(" + dup + ")");
@@ -801,6 +838,7 @@ public class LawParentChildSplitter {
         return chunks;
     }
 
+    /** 递归按 {@link #SENTENCE_SEPARATORS} 优先级逐层细拆超长单段，全部标点耗尽仍超限时按字符硬切 */
     private static List<TextPiece> splitLongParagraphRecursively(String text, int chunkSize, int sepIndex) {
         if (text.length() <= chunkSize) {
             return List.of(new TextPiece(text, ""));
@@ -859,6 +897,7 @@ public class LawParentChildSplitter {
         return parts;
     }
 
+    /** 按各原子片段携带的 {@code joinAfter} 还原拼接滑动窗口文本（末片段不追加尾连接符） */
     private static String renderWindow(Deque<TextPiece> window) {
         StringBuilder sb = new StringBuilder();
         int i = 0;
@@ -873,17 +912,30 @@ public class LawParentChildSplitter {
         return sb.toString();
     }
 
+    /** 递归切分产出的原子文本片段（携带紧随其后的语义连接符如换行、空格或空串） */
     private record TextPiece(String text, String joinAfter) {
     }
 
     // ==================== 统一 450/80 子块拆解（正式法条结构化贪心攒批，零碎片特例） ====================
 
+    /** 正式法条单“款”的结构化解析单元（普通款仅有 {@code leadIn}，列举款同时包含冒号导语与 {@code enumItems}） */
     private record StatuteClause(int clauseNo, String leadIn, List<String> enumItems) {
         boolean isEnumerated() {
             return !enumItems.isEmpty();
         }
     }
 
+    /**
+     * 将单条父块按统一 450/80 尺度拆解为带完整上下文前缀（《法名》编/章/节 条号 [第X款：]）的检索子块：
+     * <ul>
+     *   <li>非正式法条父块（题注与文首、附件、公文、案例）：直接走 450/80 递归字符贪心合并；</li>
+     *   <li>≤450 字的正式法条：强制保持 1 父 = 1 子，防止拆散条件与结果；</li>
+     *   <li>&gt;450 字的多款/多列举长法条：先解析款项结构，普通款按 450 字贪心合并、列举款按 450 字攒批并每批注入冒号引导句。</li>
+     * </ul>
+     *
+     * @param parent 待拆分的父块
+     * @return 顺序编号的检索子块列表（初始状态为 DRAFT）
+     */
     public List<LawChildChunk> splitParentToChildren(LawParentChunk parent) {
         List<LawChildChunk> children = new ArrayList<>();
         String headerPrefix = buildHeaderPrefix(parent);
@@ -968,6 +1020,10 @@ public class LawParentChildSplitter {
         return children;
     }
 
+    /**
+     * 将长正式法条的各自然段解析为结构化“款”序列：
+     * 识别“冒号结尾引导句 + 后续（一）（二）/1.2.列举项”绑定为列举款，其余归为普通款，同时兼容无引导句的孤立列举项。
+     */
     private List<StatuteClause> parseStatuteClauses(List<String> paragraphs) {
         List<StatuteClause> clauses = new ArrayList<>();
         int clauseNo = 0;
@@ -1061,6 +1117,7 @@ public class LawParentChildSplitter {
         return childSeq;
     }
 
+    /** 将缓冲区内已攒批的连续普通款冲刷输出为一个子块并清空缓冲 */
     private int flushPendingPlainClauses(List<LawChildChunk> children,
                                          LawParentChunk parent,
                                          String headerPrefix,
@@ -1075,6 +1132,7 @@ public class LawParentChildSplitter {
 
     // ==================== 父子块构建、审计与中文条号工具 ====================
 
+    /** 构造标准 {@link LawParentChunk}：生成唯一 {@code {lawCode}_{version}_ART{seq}} 主键并计算正文 MD5 哈希 */
     private LawParentChunk buildParent(String lawCode,
                                        String lawName,
                                        String version,
@@ -1106,6 +1164,7 @@ public class LawParentChildSplitter {
                 .build();
     }
 
+    /** 判断父块是否属于正式法条（序号 &gt; 0 且 articleNo 匹配“第X条(之Y)”），用于区分正式条文与题注/附件/公文 */
     private boolean isStatuteArticleParent(LawParentChunk parent) {
         if (parent == null || parent.getArticleSeq() <= 0.0 || parent.getArticleNo() == null) {
             return false;
@@ -1113,6 +1172,7 @@ public class LawParentChildSplitter {
         return ARTICLE_PATTERN.matcher(parent.getArticleNo().trim()).matches();
     }
 
+    /** 剥离父条文正文开头重复的条号前缀（因 {@link #buildHeaderPrefix} 已在子块头部统一注入条号，防双写） */
     private String stripLeadingArticleNo(String fullText, String articleNo) {
         if (fullText == null || fullText.isEmpty() || articleNo == null || articleNo.isBlank()) {
             return fullText == null ? "" : fullText;
@@ -1126,6 +1186,7 @@ public class LawParentChildSplitter {
         return fullText;
     }
 
+    /** 为多款长条文生成“第X款：”显式款号标签（若原文已自带“第X款”字样则不再重复拼接） */
     private String buildClauseLabel(int clauseNo, String content) {
         if (content != null && EXPLICIT_CLAUSE_PREFIX.matcher(content).find()) {
             return "";
@@ -1133,6 +1194,10 @@ public class LawParentChildSplitter {
         return "第" + clauseNo + "款：";
     }
 
+    /**
+     * 拼装注入到每个检索子块头部的完整上位语义路径前缀（如 {@code 《治安管理处罚法》第三章 违反治安管理的行为和处罚 第七十二条 }），
+     * 自动避免编/章/条号同名时的重复拼接。
+     */
     private String buildHeaderPrefix(LawParentChunk parent) {
         StringBuilder sb = new StringBuilder();
         sb.append('《').append(parent.getLawName()).append('》');
@@ -1154,6 +1219,7 @@ public class LawParentChildSplitter {
         return sb.toString();
     }
 
+    /** 构造继承父块版本与时效元数据的单个子块（ID 格式 {@code {parentId}_C{seq}}，初始态为 DRAFT） */
     private LawChildChunk buildChild(LawParentChunk parent, int childSeq, String enrichedText) {
         return LawChildChunk.builder()
                 .childId(parent.getParentId() + "_C" + childSeq)
@@ -1169,6 +1235,9 @@ public class LawParentChildSplitter {
                 .build();
     }
 
+    /**
+     * 连续整数条号漏条审计：在最小到最大整数条号区间内扫描空缺，输出如 {@code ["第71条"]} 的疑似漏切清单。
+     */
     public static List<String> auditMissingArticleSeqs(List<Double> seqs) {
         if (seqs == null || seqs.size() < 2) {
             return List.of();
@@ -1205,6 +1274,7 @@ public class LawParentChildSplitter {
                 .toList());
     }
 
+    /** 判定单行是否属于独立结构标题行（正则匹配、长度 ≤55 且不以句末标点结尾，防把正文中提及章名的句子误判为标题） */
     private boolean isHeadingLine(Pattern pattern, String line) {
         if (line == null || line.isEmpty() || line.length() > 55 || !pattern.matcher(line).matches()) {
             return false;
@@ -1214,6 +1284,7 @@ public class LawParentChildSplitter {
                 && last != ';' && last != ':' && last != '.';
     }
 
+    /** 规范化标题文字：消除公文排版的汉字间拉宽空格（如“第一章 总  纲” → “第一章 总纲”），保留序号与标题名间的单空格 */
     private String normalizeHeadingTitle(String line) {
         if (line == null || line.isBlank()) {
             return "";
@@ -1234,6 +1305,7 @@ public class LawParentChildSplitter {
         return title.isEmpty() ? prefix : (prefix + " " + title);
     }
 
+    /** 用 {@code " / "} 拼接上下两级标题路径（如“第三章 违法行为和处罚 / 第一节 调查”），并做 250 字符安全截断 */
     private String formatJoinedTitle(String upper, String lower) {
         String u = upper == null ? "" : upper.trim();
         String l = lower == null ? "" : lower.trim();
@@ -1246,6 +1318,7 @@ public class LawParentChildSplitter {
         return combined.length() > 250 ? combined.substring(0, 250) : combined;
     }
 
+    /** 统计文本按行 trim 后的总有效字符数，用于正文覆盖率与字符损耗率计算 */
     private int countNonWhitespaceLinesChars(String text) {
         if (text == null || text.isBlank()) {
             return 0;
@@ -1257,6 +1330,10 @@ public class LawParentChildSplitter {
         return total;
     }
 
+    /**
+     * 计算切片字符损耗率（百分比，保留 2 位小数）：
+     * 扣除已吸收为父块元数据字段的纯结构标题字数后，对比父块汇总正文覆盖率，用于校验切片零失真。
+     */
     private double computeCharLossRate(String cleanText, List<LawParentChunk> parents, int skippedHeadingChars) {
         if (cleanText == null || cleanText.isBlank()) {
             return 0.0;
@@ -1273,6 +1350,9 @@ public class LawParentChildSplitter {
         return BigDecimal.valueOf(loss).setScale(2, RoundingMode.HALF_UP).doubleValue();
     }
 
+    /**
+     * 从完整条号标签（如“第一百三十三条之一”“第71条”）解析数值排序序号；非正式条号返回 {@code -1.0}。
+     */
     public static double parseArticleNoLabel(String articleNo) {
         if (articleNo == null || articleNo.isBlank()) {
             return -1.0;
@@ -1284,6 +1364,9 @@ public class LawParentChildSplitter {
         return parseChineseArticleSeq(m.group(1), m.group(2));
     }
 
+    /**
+     * 将中文或阿拉伯数字主条号与“之X”附条号转换为严格单调递增的浮点序号（如 133 + 一 → 133.1；十及以上映射至 0.901+ 防碰撞）。
+     */
     public static double parseChineseArticleSeq(String mainCn, String subCn) {
         int mainVal = parseChineseNumber(mainCn);
         if (mainVal <= 0) {
@@ -1301,6 +1384,9 @@ public class LawParentChildSplitter {
         return mainVal + frac;
     }
 
+    /**
+     * 将中文数字（支持零~九千九百九十九，如“一百零五”“十”“两百”）或纯阿拉伯数字字符串解析为正整数，非法字符返回 {@code -1}。
+     */
     public static int parseChineseNumber(String token) {
         if (token == null || token.isBlank()) {
             return -1;

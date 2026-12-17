@@ -14,7 +14,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 民警模拟登录与 JWT 签发接口（支持一键切换 3 个角色验证 ABAC 数据隔离）。
+ * 民警模拟登录与 JWT 签发控制器（面向前端直连）。
+ *
+ * <p>核心职责：签发包含民警警号、所属办案单位、行政层级路径（{@code orgPath}）与角色（基层办案民警/市局法制审核员）
+ * 的标准 JWT，支持在演示与联调中一键切换 3 个典型角色，直观验证跨所 ABAC 数据隔离与市局跨所审查权限。
  */
 @RestController
 @RequestMapping("/api/auth")
@@ -23,11 +26,21 @@ public class AuthController {
 
     private final JwtTokenProvider jwtTokenProvider;
 
+    /**
+     * 模拟登录请求体。
+     */
     @Data
     public static class MockLoginRequest {
+        /** 预置民警角色标识：{@code P10086}（城东所，默认）、{@code P20001}（城西所）、{@code P90001}（市局法制审核员） */
         private String roleKey;
     }
 
+    /**
+     * 模拟民警登录并签发 24 小时有效 JWT。
+     *
+     * <p>调用方：前端登录/顶部角色切换栏直连（无需预先携带 JWT）。
+     * 签发后的 JWT 将由前端随请求头发送至 8080/8081，并在 8081 → 8082 MCP → 8080 整条链路原样透传用于 ABAC 鉴权。
+     */
     @PostMapping("/mock-login")
     public ApiResponse<Map<String, Object>> mockLogin(@RequestBody MockLoginRequest req) {
         String key = req == null || req.getRoleKey() == null ? "P10086" : req.getRoleKey();

@@ -32,15 +32,31 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Neo4j 案件关系图谱服务（归属 biz-server 独占 Neo4j）：
- * - 三层实体对齐：L1 实名跨案唯一 / L2 无证案间隔离 / L3 本案拼音或 JW>=0.90 标 SUSPECT_SAME；
- * - 案件级 Redisson RLock + 按 entityKey 字典序单事务原子重建；
- * - 对外提供前端全案图谱查询 + 给 MCP 转发调用的 ABAC 强过滤人员图谱查询。
+ * Neo4j 案件关系图谱核心领域服务（归属 {@code lexguard-biz-server} 独占 Neo4j 图库边界）。
+ *
+ * <p>上下游调用方：
+ * <ul>
+ *   <li><b>8081 Workflow 引擎</b>：经 {@code /internal/biz/graph/rebuild} 异步触发单案图谱重建；</li>
+ *   <li><b>前端图谱面板</b>：经 {@code /api/graph/{caseId}} 查询单案可视化节点与关系边；</li>
+ *   <li><b>8082 MCP 网关（透传民警 JWT）</b>：经 {@code /internal/biz/graph/person} 执行带实时 ABAC 下推的人员关系检索。</li>
+ * </ul>
+ *
+ * <p>核心架构不变式：
+ * <ol>
+ *   <li><b>三层实体对齐</b>：L1 实名身份证跨案唯一（串并案底座，主键仅存哈希不漏明文）；L2 无证口供人员按 {@code caseId} 案间隔离
+ *       （杜绝跨案“同名张伟”误连成假团伙）；L3 本案内部通过拼音同音或 Jaro-Winkler ≥ 0.90 挂接 {@code SUSPECT_SAME} 提示边而非强行合并；</li>
+ *   <li><b>防并发冲突与死锁</b>：案件级 Redisson {@code RLock} 串联同案重建，节点按 {@code entityKey} 字典序排序后逐个 {@code MERGE}
+ *       避免跨案共享节点加锁环路；</li>
+ *   <li><b>单事务原子切换</b>：在同一个写事务内完成“删本案旧边 → 有序 MERGE 节点 → 建本案新边”，防止并发读到半截空图；</li>
+ *   <li><b>边级 ABAC 属性冗余</b>：将 {@code org_id}/{@code org_path}/{@code handler_ids} 写入每条 {@code :REL} 边，
+ *       人员跨案查图时直接下推到 Cypher {@code WHERE} 过滤。</li>
+ * </ol>
  */
 @Slf4j
 @Service
 public class CaseGraphService {
 
+    /** Neo4j 动态追加子标签的白名单集合，严防外部实体类型拼接 Cypher 引发注入风险 */
     private static final Set<String> ALLOWED_SUBLABELS = Set.of("Person", "Org", "Place", "Item");
 
     private final Driver neo4jDriver;
@@ -58,25 +74,59 @@ public class CaseGraphService {
         this.graphExecutor = graphExecutor;
     }
 
+    /**
+     * 对齐后的图谱实体节点快照（用于排序去重与批量 MERGE）。
+     *
+     * @param entityKey  三层对齐生成的全局/案级唯一键（{@code ID_<md5>} 或 {@code CASE_<caseId>_<md5>}）
+     * @param name       实体展示名称
+     * @param entityType 归一化实体类型（{@code PERSON/ORG/PLACE/ITEM}）
+     * @param subLabel   Neo4j 辅助子标签（受 {@link #ALLOWED_SUBLABELS} 白名单约束）
+     * @param maskedIdNo 脱敏身份证号（无证或非人员时为空串）
+     * @param role       实体涉案角色（如“嫌疑人”“证人”）
+     */
     public record AlignedNode(String entityKey, String name, String entityType, String subLabel,
                               String maskedIdNo, String role) {
     }
 
+    /**
+     * 对齐后的图谱有向关系边快照（承载证据引文与 ABAC 权限标签）。
+     *
+     * @param fromKey     起点实体 {@code entityKey}
+     * @param toKey       终点实体 {@code entityKey}
+     * @param relType     关系类型（如 {@code ACCOMPLICE}、{@code SUSPECT_SAME}、默认 {@code RELATED_TO}）
+     * @param caseId      所属案件 ID（用于单案重写清理与来源溯源）
+     * @param recordId    来源笔录文书 ID
+     * @param qaId        来源问答段落 ID
+     * @param quote       笔录原文证据引文（严禁无据成边）
+     * @param confidence  关系抽取置信度（默认 0.85，疑似同人边固定 0.92）
+     * @param suspectSame 是否为 L3 规则生成的“同案疑似同一人”提示边
+     * @param orgId       案件主办单位编码（供基层民警 ABAC 过滤）
+     * @param orgPath     案件行政层级路径前缀（供市局法制审核员 ABAC 前缀过滤）
+     * @param handlerIds  案件主办/协办警号列表（供基层民警 ABAC 归属过滤）
+     */
     public record AlignedEdge(String fromKey, String toKey, String relType, String caseId,
                               String recordId, String qaId, String quote, double confidence,
                               boolean suspectSame, String orgId, String orgPath, List<String> handlerIds) {
     }
 
+    /**
+     * 异步投递单案图谱重建任务至独立守护线程池 {@code graphExecutor}，避免阻塞 8081 Workflow 主分析链路。
+     */
     public void rebuildCaseGraphAsync(BizContractDtos.GraphRebuildRequest req) {
         graphExecutor.execute(() -> rebuildCaseGraphSync(req));
     }
 
+    /**
+     * 同步执行单案 Neo4j 关系图谱全量原子重建：
+     * 加案件级分布式锁 → 加载实名底座 → 三层实体对齐与构边 → 按 {@code entityKey} 字典序防死锁排序 → 单写事务删旧建新。
+     */
     public void rebuildCaseGraphSync(BizContractDtos.GraphRebuildRequest req) {
         if (req == null || req.getContext() == null || req.getFactCards() == null || req.getFactCards().isEmpty()) {
             return;
         }
         InquestContext ctx = req.getContext();
         String caseId = ctx.getCaseId();
+        // Step 1：按 caseId 获取案件级 Redisson 分布式锁，防止同一案件并发触发重建互相覆盖
         RLock caseLock = redissonClient.getLock(LexGuardConstants.REDIS_GRAPH_LOCK_PREFIX + caseId);
         boolean locked = false;
         try {
@@ -85,6 +135,7 @@ public class CaseGraphService {
                 log.debug("Skip concurrent graph rebuild for caseId={}", caseId);
                 return;
             }
+            // Step 2：加载本案 MySQL 权威实名人员表作为 L1 对齐底座（姓名 -> 实名档案）
             List<PersonInfoEntity> dbPersons = personInfoMapper.selectList(new LambdaQueryWrapper<PersonInfoEntity>()
                     .eq(PersonInfoEntity::getCaseId, caseId));
             Map<String, PersonInfoEntity> realPersonByName = new HashMap<>();
@@ -95,6 +146,7 @@ public class CaseGraphService {
             Map<String, AlignedNode> nodesByKey = new LinkedHashMap<>();
             Map<String, String> nameToKeyInCase = new HashMap<>();
 
+            // 将本案已登记实名人员预先注册到节点表，优先确立 L1（身份证 MD5）跨案唯一键
             for (PersonInfoEntity p : dbPersons) {
                 String key = buildEntityKey(caseId, p.getPersonName(), "PERSON", p.getIdNo());
                 nodesByKey.put(key, new AlignedNode(
@@ -104,6 +156,7 @@ public class CaseGraphService {
                 nameToKeyInCase.put(p.getPersonName(), key);
             }
 
+            // Step 3：遍历事实卡片中的实体与关系，完成 L1（有证跨案唯一）/ L2（无证案间隔离）实体对齐
             List<AlignedEdge> edges = new ArrayList<>();
             for (BizContractDtos.GraphFactCardDto fc : req.getFactCards()) {
                 if (fc.getEntities() != null) {
@@ -111,6 +164,7 @@ public class CaseGraphService {
                         if (ent.getName() == null || ent.getName().isBlank()) {
                             continue;
                         }
+                        // 证件号优先取事实卡片提取值，缺失时回查本案实名表补齐，避免同一实名嫌疑人退化为无证孤点
                         String idNo = (ent.getIdNo() != null && !ent.getIdNo().isBlank())
                                 ? ent.getIdNo()
                                 : (realPersonByName.containsKey(ent.getName()) ? realPersonByName.get(ent.getName()).getIdNo() : "");
@@ -127,6 +181,7 @@ public class CaseGraphService {
 
                 if (fc.getRelations() != null) {
                     for (BizContractDtos.GraphRelationDto rel : fc.getRelations()) {
+                        // 严格遵循“无引文不构边”原则，过滤缺少端点或证据原话的幻觉关系
                         if (rel.getFrom() == null || rel.getTo() == null
                                 || rel.getFrom().isBlank() || rel.getTo().isBlank()
                                 || rel.getQuote() == null || rel.getQuote().isBlank()) {
@@ -136,6 +191,7 @@ public class CaseGraphService {
                                 realPersonByName, nodesByKey, nameToKeyInCase);
                         String toKey = resolveOrCreateEntityKey(caseId, rel.getTo().trim(), inferTargetType(rel.getRelType()),
                                 realPersonByName, nodesByKey, nameToKeyInCase);
+                        // 过滤自环边，避免图谱出现节点指向自身的冗余连线
                         if (fromKey.equals(toKey)) {
                             continue;
                         }
@@ -152,6 +208,9 @@ public class CaseGraphService {
                 }
             }
 
+            // Step 4：L3 本案疑似同一人探测（仅限同案 PERSON 节点两两比对，严禁跨案无证合并）
+            // 命中全拼音相同（如同音笔录错字）或 Jaro-Winkler >= 0.90 时，不自动合并节点，
+            // 而是生成 suspect_same=true 的 SUSPECT_SAME 虚线提示边，由办案民警人工复核
             List<AlignedNode> personNodes = nodesByKey.values().stream()
                     .filter(n -> "PERSON".equals(n.entityType()))
                     .toList();
@@ -177,16 +236,22 @@ public class CaseGraphService {
                 }
             }
 
+            // Step 5：按 entityKey 字典序全局排序所有待 MERGE 节点
+            // 关键防死锁设计：当两个不同案件并发重建且共享多个跨案 L1 实名人物时，
+            // 统一按固定字典序获取 Neo4j 节点写锁，彻底消除交叉加锁环路死锁
             List<AlignedNode> sortedNodes = nodesByKey.values().stream()
                     .sorted(Comparator.comparing(AlignedNode::entityKey))
                     .toList();
 
+            // Step 6：在单个 Neo4j 写事务中原子切换本案图谱（删旧边 -> MERGE 节点 -> 建新边），杜绝读到“删空态”
             try (Session session = neo4jDriver.session()) {
                 session.executeWrite(tx -> {
+                    // 仅删除当前 case_id 归属的关系边，保留跨案共享节点与其他案件的边不受影响
                     tx.run("MATCH ()-[r:REL {case_id: $caseId}]-() DELETE r",
                             Values.parameters("caseId", caseId)).consume();
 
                     for (AlignedNode n : sortedNodes) {
+                        // 白名单兜底，防止非法子标签拼接进 Cypher 语句
                         String safeLabel = ALLOWED_SUBLABELS.contains(n.subLabel()) ? n.subLabel() : "Item";
                         String mergeNode = "MERGE (e:Entity {entity_key: $key}) " +
                                 "SET e:" + safeLabel + ", e.name = $name, e.entity_type = $type, " +
@@ -200,6 +265,7 @@ public class CaseGraphService {
                         )).consume();
                     }
 
+                    // 写入带证据引文及 ABAC 权限标签（org_id/org_path/handler_ids）的新关系边
                     for (AlignedEdge edge : edges) {
                         String mergeEdge = """
                                 MATCH (a:Entity {entity_key: $fromKey}), (b:Entity {entity_key: $toKey})
@@ -239,12 +305,16 @@ public class CaseGraphService {
         } catch (Exception e) {
             log.warn("Failed to rebuild Neo4j case graph for caseId={}: {}", caseId, e.getMessage());
         } finally {
+            // 仅在当前线程确实持有锁时释放，防止锁超时自动续期/释放后的非法解锁异常
             if (locked && caseLock.isHeldByCurrentThread()) {
                 caseLock.unlock();
             }
         }
     }
 
+    /**
+     * 查询指定案件的全案关系图谱（供前端图谱可视化组件展示），按 {@code case_id} 聚合去重节点与有向边列表。
+     */
     public Map<String, Object> queryCaseGraph(String caseId) {
         Map<String, Map<String, Object>> nodeMap = new LinkedHashMap<>();
         List<Map<String, Object>> edgeList = new ArrayList<>();
@@ -290,6 +360,16 @@ public class CaseGraphService {
         );
     }
 
+    /**
+     * 供 8082 MCP 网关透传 JWT 调用的涉案人员关系图谱查询（ABAC 过滤直接下推至 Cypher 边属性）。
+     *
+     * <p>权限隔离规则：
+     * <ul>
+     *   <li><b>市局法制审核员</b>：执行 {@code r.org_path STARTS WITH $auditPrefix}，支持跨派出所审查辖区内关系网络；</li>
+     *   <li><b>基层办案民警</b>：强制叠加 {@code r.org_id = $orgId AND $userId IN r.handler_ids}，仅可见本人主办/协办案件的关系边，
+     *       即使存在跨案 L1 实名节点，也绝不泄露他所案件的关系边。</li>
+     * </ul>
+     */
     public Map<String, Object> queryPersonGraphWithAbac(String personName) {
         PolicePrincipal principal = PoliceContextHolder.getPrincipal();
         if (principal == null) {
@@ -298,6 +378,7 @@ public class CaseGraphService {
         log.info("[BIZ:queryPersonGraph] user={} org={} personName={}",
                 principal.userId(), principal.orgId(), personName);
 
+        // 按民警角色在 Cypher WHERE 子句直接下推 ABAC 条件，由 Neo4j 引擎层截断无权访问的边（单次最多返回 25 条）
         String cypher = principal.isCityAuditor()
                 ? """
                   MATCH (a:Entity)-[r:REL]-(b:Entity)
@@ -354,6 +435,14 @@ public class CaseGraphService {
         }
     }
 
+    /**
+     * 生成三层对齐中的 L1/L2 实体唯一键（{@code entity_key}）：
+     * <ul>
+     *   <li><b>L1（实名有证）</b>：{@code ID_<md5(idNo)>}，跨案全局唯一以支持真实串并案，同时通过 MD5 避免主键暴露身份证明文；</li>
+     *   <li><b>L2（无证/口供提及）</b>：{@code CASE_<caseId>_<md5(name_type)>}，强制绑定 {@code caseId} 实现案间隔离，
+     *       彻底防止不同案件中同名无证人物（如多个“张伟”）在图谱中被误连成虚假团伙。</li>
+     * </ul>
+     */
     public static String buildEntityKey(String caseId, String name, String type, String idNo) {
         if (idNo != null && !idNo.isBlank()) {
             return "ID_" + PiiMaskUtil.md5Hex(idNo.trim());
@@ -361,6 +450,10 @@ public class CaseGraphService {
         return "CASE_" + caseId + "_" + PiiMaskUtil.md5Hex(name + "_" + type);
     }
 
+    /**
+     * 解析关系端点的 {@code entityKey}：若本案已登记该名称则直接复用其对齐键；
+     * 否则自动回查本案实名表补全证件号并按 L1/L2 规则创建补充节点，确保所有关系边的两端节点必存在。
+     */
     private String resolveOrCreateEntityKey(String caseId, String name, String defaultType,
                                             Map<String, PersonInfoEntity> realPersons,
                                             Map<String, AlignedNode> nodesByKey,
@@ -378,6 +471,9 @@ public class CaseGraphService {
         return key;
     }
 
+    /**
+     * 将大模型抽取的自由实体类型字符串归一化为标准四类（{@code PERSON/ORG/PLACE/ITEM}）。
+     */
     private String normalizeType(String raw) {
         if (raw == null || raw.isBlank()) {
             return "ITEM";
@@ -389,6 +485,9 @@ public class CaseGraphService {
         return "ITEM";
     }
 
+    /**
+     * 将归一化实体类型映射为受白名单约束的 Neo4j 辅助节点标签（{@code Person/Org/Place/Item}）。
+     */
     private String toSubLabel(String type) {
         return switch (type) {
             case "PERSON" -> "Person";
@@ -398,6 +497,9 @@ public class CaseGraphService {
         };
     }
 
+    /**
+     * 当关系的终点未显式出现在实体列表中时，根据关系类型关键词启发式推断终点实体类别。
+     */
     private String inferTargetType(String relType) {
         if (relType == null) return "ITEM";
         String u = relType.toUpperCase(Locale.ROOT);

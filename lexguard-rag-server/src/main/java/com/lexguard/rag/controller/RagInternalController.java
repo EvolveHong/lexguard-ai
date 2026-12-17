@@ -31,6 +31,9 @@ public class RagInternalController {
     private final LawCitationVerifier lawCitationVerifier;
     private final BailianEmbeddingClient embeddingClient;
 
+    /**
+     * 内部法规混合检索接口：支持携带多轮对话历史与调用方直填的目标法名/条号，返回标准化跨服务检索 Trace DTO。
+     */
     @PostMapping("/search")
     public ApiResponse<RagContractDtos.LawSearchTraceDto> search(@RequestBody RagContractDtos.RagSearchRequest req) {
         List<String> history = req.getRecentHistory() == null ? List.of() : req.getRecentHistory();
@@ -42,6 +45,10 @@ public class RagInternalController {
         return ApiResponse.ok(toTraceDto(trace));
     }
 
+    /**
+     * 内部法条引用防幻觉反查校验接口：在候选父条文集合中核验大模型输出的 {@code legalSource}，
+     * 校验通过则回填真实 {@code parentId / version / fullText}。
+     */
     @PostMapping("/verify")
     public ApiResponse<RagContractDtos.LawCitationVerifyDto> verify(@RequestBody RagContractDtos.RagVerifyRequest req) {
         List<LawSearchHit> hits = req.getCandidates() == null ? List.of()
@@ -58,12 +65,18 @@ public class RagInternalController {
                 .build());
     }
 
+    /**
+     * 内部统一批量向量化接口：对外收口百炼 10 条分批与 1024 维向量规格，供上游矛盾语义去重与离线评测复用。
+     */
     @PostMapping("/embed")
     public ApiResponse<RagContractDtos.RagEmbedResponse> embed(@RequestBody RagContractDtos.RagEmbedRequest req) {
         List<List<Float>> vectors = embeddingClient.embedBatch(req.getTexts());
         return ApiResponse.ok(RagContractDtos.RagEmbedResponse.builder().vectors(vectors).build());
     }
 
+    /**
+     * 将本服务内部的 {@link LawSearchTrace} 领域模型转换为跨服务契约 {@link RagContractDtos.LawSearchTraceDto}。
+     */
     private RagContractDtos.LawSearchTraceDto toTraceDto(LawSearchTrace t) {
         List<RagContractDtos.LawSearchHitDto> hits = t.getResults() == null ? List.of()
                 : t.getResults().stream().map(h -> RagContractDtos.LawSearchHitDto.builder()
@@ -98,6 +111,9 @@ public class RagInternalController {
                 .build();
     }
 
+    /**
+     * 将上游传入的契约命中 DTO 还原为内部 {@link LawSearchHit}，供引用校验器统一处理。
+     */
     private LawSearchHit fromHitDto(RagContractDtos.LawSearchHitDto d) {
         return LawSearchHit.builder()
                 .parentId(d.getParentId())

@@ -30,7 +30,15 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 案件、审讯笔录、人员办案区状态（唯一 ABAC 收口）与打印审计核心领域服务。
+ * 案件主数据、审讯笔录上下文、六要素规范字典、办案区状态核查（ABAC 唯一收口）与打印审计核心领域服务。
+ *
+ * <p>上下游调用方与职责划分：
+ * <ul>
+ *   <li><b>前端笔录工作台（{@code InquestController}）</b>：拉取审讯摘要列表与单场审讯结构化问答详情；</li>
+ *   <li><b>8081 Workflow 引擎（{@code BizInternalController}）</b>：装配强校验三标识的权威审讯上下文、
+ *       按笔录类型/案由过滤六要素字典、持久化打印拦截/强制放行审计流水；</li>
+ *   <li><b>8082 MCP 网关（透传民警 JWT）</b>：执行授权案件目录实体解析（防存在性探测）及实时 ABAC 办案区状态核查（证件脱敏）。</li>
+ * </ul>
  */
 @Slf4j
 @Service
@@ -44,6 +52,9 @@ public class InquestBizService {
     private final PrintAuditMapper printAuditMapper;
     private final ObjectMapper objectMapper;
 
+    /**
+     * 查询全部审讯场次摘要列表（聚合所属案件及被讯问/询问人基础信息），供前端左侧笔录列表渲染。
+     */
     public List<Map<String, Object>> listInquests() {
         List<InquestInfoEntity> inquests = inquestMapper.selectList(new LambdaQueryWrapper<InquestInfoEntity>()
                 .orderByAsc(InquestInfoEntity::getInquestId));
@@ -67,6 +78,10 @@ public class InquestBizService {
         return list;
     }
 
+    /**
+     * 查询单场审讯完整详情（案件、涉案人、原始 HTML 分段及经 {@link NoteHtmlParser} 解析后的结构化问答行），
+     * 供前端笔录工作台展示；审讯记录不存在时抛出 404 {@link BizException}。
+     */
     public Map<String, Object> getInquestDetail(String inquestId) {
         InquestInfoEntity inq = inquestMapper.selectById(inquestId);
         if (inq == null) {
@@ -87,6 +102,15 @@ public class InquestBizService {
         return res;
     }
 
+    /**
+     * 供 8081 Workflow 引擎调用的权威审讯上下文装配接口：
+     * <ol>
+     *   <li><b>核心三标识强校验</b>：必须同时存在审讯记录、案件主数据、涉案人档案，否则直接阻断拒绝 AI 盲跑；</li>
+     *   <li><b>上下文快照构建</b>：组装包含组织路径、办案人列表、未成年人标识等权限与合规字段的 {@link InquestContext}；</li>
+     *   <li><b>六要素动态过滤</b>：按当前笔录类型（{@code recordType}）与案由（{@code caseReason}）筛选适用要素清单
+     *       （字典中两字段为空串/null 视为全类型/全案由通用通配）。</li>
+     * </ol>
+     */
     public BizContractDtos.InquestContextResponse loadAuthoritativeContext(String inquestId) {
         InquestInfoEntity inq = inquestMapper.selectById(inquestId);
         if (inq == null) {
@@ -119,6 +143,7 @@ public class InquestBizService {
                 .minor(ci.getIsMinor() != null && ci.getIsMinor() == 1)
                 .build();
 
+        // 按 sortNo 升序读取全量六要素字典，并按笔录类型与案由做双维度过滤（字典字段为空表示通配适用）
         List<ElementDictEntity> allElements = elementDictMapper.selectList(new LambdaQueryWrapper<ElementDictEntity>()
                 .orderByAsc(ElementDictEntity::getSortNo));
         List<BizContractDtos.ElementDictDto> applicable = allElements.stream()
@@ -143,6 +168,10 @@ public class InquestBizService {
                 .build();
     }
 
+    /**
+     * 按指定的笔录类型与案由独立查询适用的六要素字典（字典项对应字段为空串/null 时视为通用要素命中），
+     * 供 8081 Workflow 引擎按元数据动态拉取质检维度。
+     */
     public List<BizContractDtos.ElementDictDto> loadElementsByMeta(String recordType, String caseReason) {
         List<ElementDictEntity> all = elementDictMapper.selectList(new LambdaQueryWrapper<ElementDictEntity>()
                 .orderByAsc(ElementDictEntity::getSortNo));
@@ -163,9 +192,13 @@ public class InquestBizService {
     }
 
     /**
-     * 供 MCP 网关转发调用的授权案件目录检索（Entity Resolution）：
-     * 严格按当前民警实时 ABAC 过滤可见案件，支持按案名/案由/单位/涉案人/编号解析真实 caseId；
-     * 无权访问的他所案件在过滤层静默不可见（防存在性探测）。
+     * 供 8082 MCP 网关透传 JWT 调用的授权案件目录检索（Entity Resolution）：
+     * <ul>
+     *   <li><b>实时 ABAC 先置过滤</b>：逐案校验 {@code principal.canAccessCase(orgId, orgPath, handlers)}，
+     *       无权访问的他所案件在过滤层静默跳过，绝不返回“存在但无权”提示，严格贯彻防存在性探测；</li>
+     *   <li><b>多字段拼接匹配</b>：将案件 ID、受立案号、案名、案件性质、案由、办案单位与全部涉案人姓名拼装为待检索串，
+     *       交由 {@link #matchesCaseKeyword} 完成通用关键词/中文缩略案名解析，帮助大模型准确反查真实 {@code caseId}。</li>
+     * </ul>
      */
     public Map<String, Object> searchAuthorizedCasesWithAbac(String keyword) {
         PolicePrincipal principal = requirePrincipal();
@@ -180,6 +213,7 @@ public class InquestBizService {
 
         for (CaseInfoEntity ci : allCases) {
             List<String> handlers = parseJsonList(ci.getHandlerIds());
+            // 先置 ABAC 静默过滤：无权他所案件不参与匹配也不暴露任何存在痕迹
             if (!principal.canAccessCase(ci.getOrgId(), ci.getOrgPath(), handlers)) {
                 continue;
             }
@@ -190,6 +224,7 @@ public class InquestBizService {
                     .filter(n -> n != null && !n.isBlank())
                     .toList();
 
+            // 汇总案件全维度检索文本，兼容按编号、案名、案由、派出所或涉案人姓名反查
             String searchable = String.join(" ",
                     safe(ci.getCaseId()),
                     safe(ci.getCaseNo()),
@@ -221,9 +256,14 @@ public class InquestBizService {
     }
 
     /**
-     * 通用文本检索匹配（零业务词表硬编码）：
-     * 1) 空白分词后全词子串命中，或整体直接子串命中；
-     * 2) 针对中文缩略案名（如“城西盗窃案”匹配“王某城西小区盗窃电动车案”），按通用字符 2-gram 重合度判定（需至少命中 2 个不重叠二元组且覆盖率 >= 40%）。
+     * 通用文本检索匹配算法（零业务词表硬编码，三级降级策略）：
+     * <ol>
+     *   <li><b>整体子串直配</b>：忽略大小写直接判定是否包含完整关键词；</li>
+     *   <li><b>空白多词全命中</b>：若关键词含空格拆分后的多个词项（如“盗窃 电动车”），全部命中即通过；</li>
+     *   <li><b>中文缩略案名通用 2-gram 重合度匹配</b>：去除常见中英文标点与空白后，长度不足 4 字退回子串匹配；
+     *       4 字及以上按滑动字符 2-gram 切分（例如“城西盗窃案”切为“城西/西盗/盗窃/窃案”去匹配“王某城西小区盗窃电动车案”），
+     *       要求至少命中 2 个二元组且二元组覆盖率 ≥ 40%，兼顾高召回与防跨案误命中。</li>
+     * </ol>
      */
     static boolean matchesCaseKeyword(String searchableText, String keyword) {
         if (keyword == null || keyword.isBlank()) {
@@ -234,9 +274,11 @@ public class InquestBizService {
         }
         String normText = searchableText.toLowerCase();
         String normKw = keyword.trim().toLowerCase();
+        // 策略 1：完整关键词直接子串命中
         if (normText.contains(normKw)) {
             return true;
         }
+        // 策略 2：空白分隔多关键词全部命中
         String[] spaceTokens = normKw.split("\\s+");
         if (spaceTokens.length > 1) {
             boolean allHit = true;
@@ -250,6 +292,7 @@ public class InquestBizService {
                 return true;
             }
         }
+        // 策略 3：去标点后针对 4 字及以上的缩略案名计算滑动 2-gram 覆盖率
         String compactKw = normKw.replaceAll("[\\s《》“”\"'()（）·、,，。:：]", "");
         if (compactKw.length() < 4) {
             return normText.contains(compactKw);
@@ -266,12 +309,18 @@ public class InquestBizService {
         return matchedBigrams >= 2 && (double) matchedBigrams / totalBigrams >= 0.40;
     }
 
+    /** 空值安全转空串，防止拼接检索文本或返回 Map 时出现 null 异常 */
     private static String safe(String s) {
         return s == null ? "" : s;
     }
 
     /**
-     * 供 MCP 网关转发调用的办案区状态查询：唯一收口 ABAC 数据权限校验与身份证号脱敏。
+     * 供 8082 MCP 网关透传 JWT 调用的涉案人员办案区在区状态合规核查（唯一 ABAC 收口）：
+     * <ol>
+     *   <li>直查 MySQL {@code lg_case_info} 做实时 ABAC 权限校验，越权访问明确返回 {@code authorized=false} 并记录拦截审计日志；</li>
+     *   <li>校验通过后查询案件关联涉案人列表，身份证号强制经 {@link PiiMaskUtil#maskIdNo} 脱敏输出；</li>
+     *   <li>将 {@code inZoneStatus} 数值映射为可读中文状态标签（0=未入区风险告警 / 1=在办案区 / 2=已出区）。</li>
+     * </ol>
      */
     public Map<String, Object> queryPersonZoneStatusWithAbac(String caseId) {
         PolicePrincipal principal = requirePrincipal();
@@ -283,6 +332,7 @@ public class InquestBizService {
             return Map.of("found", false, "message", "未找到案件 " + caseId);
         }
 
+        // 实时 ABAC 校验：基层民警须匹配办案单位且在 handlerIds 内；市局法制审核员须匹配 orgPath 前缀
         List<String> handlers = parseJsonList(caseInfo.getHandlerIds());
         if (!principal.canAccessCase(caseInfo.getOrgId(), caseInfo.getOrgPath(), handlers)) {
             log.warn("[ABAC_DENIED] user={} tried to access case={} owned by {}",
@@ -300,6 +350,7 @@ public class InquestBizService {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("personId", p.getPersonId());
             row.put("personName", p.getPersonName());
+            // 严禁明文外泄，所有对外返回均输出脱敏身份证号（前6后4中间掩码）
             row.put("maskedIdNo", PiiMaskUtil.maskIdNo(p.getIdNo()));
             row.put("personRole", p.getPersonRole());
             row.put("inZoneStatus", p.getInZoneStatus());
@@ -321,6 +372,9 @@ public class InquestBizService {
         );
     }
 
+    /**
+     * 将 8081 Workflow 引擎上报的打印拦截或民警强制放行审计事件落库 MySQL {@code lg_print_audit} 表。
+     */
     public void recordPrintAudit(BizContractDtos.PrintAuditRequest req) {
         PrintAuditEntity audit = new PrintAuditEntity();
         audit.setDocumentId(req.getDocumentId());
@@ -332,6 +386,9 @@ public class InquestBizService {
         printAuditMapper.insert(audit);
     }
 
+    /**
+     * 强制提取当前请求线程中的已验签民警身份主体；缺失时抛出 {@link SecurityException}（由全局异常处理器返回 401）。
+     */
     private PolicePrincipal requirePrincipal() {
         PolicePrincipal principal = PoliceContextHolder.getPrincipal();
         if (principal == null) {
@@ -340,6 +397,9 @@ public class InquestBizService {
         return principal;
     }
 
+    /**
+     * 安全反序列化 JSON 字符串数组（用于解析 {@code handlerIds} 与 {@code rawHtmlJson}），格式异常时降级返回空列表。
+     */
     private List<String> parseJsonList(String json) {
         if (json == null || json.isBlank()) {
             return List.of();

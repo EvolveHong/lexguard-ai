@@ -40,11 +40,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+/**
+ * 法律垂直 RAG 核心引擎离线单元测试套件：
+ * 覆盖中文/阿拉伯条号解析、多策略父子切片、表格跨页展平、DOCX/PDF 三级漏斗解析与动态去页眉页脚、
+ * 文档类型首中尾抽样与指纹降级路由、查询意图改写解析、Self-Query 法典边界对齐、加权 RRF 以及引用防幻觉反查校验。
+ */
 class LawRagCoreTest {
 
     private final LawParentChildSplitter splitter = new LawParentChildSplitter();
     private final LawCitationVerifier verifier = new LawCitationVerifier();
 
+    /** 验证中文与阿拉伯数字条号（含“之X”附条）序号解析及阿拉伯条号成文法无漏条切片 */
     @Test
     void chineseArticleSeqParserShouldHandleStandardAndSubArticles() {
         assertThat(LawParentChildSplitter.parseChineseArticleSeq("一", null)).isEqualTo(1.0);
@@ -63,6 +69,7 @@ class LawRagCoreTest {
         assertThat(r.getMissingArticleNos()).isEmpty();
     }
 
+    /** 验证条文内交叉引用（“第X条的规定”）防误切、漏条精准审计以及长列举条文冒号导语/章节前缀注入 */
     @Test
     void splitterShouldGuardCrossReferenceAndInjectLeadInAndAuditGaps() {
         String statute = """
@@ -98,6 +105,7 @@ class LawRagCoreTest {
         assertThat(report.getCharLossRate()).isLessThan(1.0);
     }
 
+    /** 验证动词开头条文不被误吞、章/节级联拼接与跨章清空旧节，以及拉宽空格标题规范化 */
     @Test
     void splitterShouldNotSwallowVerbStartedArticlesAndShouldCascadeChapterSection() {
         String sample = """
@@ -128,6 +136,7 @@ class LawRagCoreTest {
         assertThat(r.getParents().get(3).getChapterTitle()).isEqualTo("第四章 附则");
     }
 
+    /** 验证多列举长法条按 450 字贪心攒批防碎片化，以及单款不加“第1款：”与多款显式标款号的区分规则 */
     @Test
     void splitterShouldPackEnumeratedItemsAndDistinguishSingleVsMultiClauseWithoutFragmentation() {
         // 1. 真实全量《治安管理处罚法》第139条（559字，第1款含14项 + 第2款）：应贪心攒批为 3 个饱满子块，而非 15~16 个碎片
@@ -232,6 +241,7 @@ class LawRagCoreTest {
         );
     }
 
+    /** 验证服务端法条引用精确反查通过与幻觉拦截，同时校验 BM25 Query Expansion 三路布尔构造逻辑 */
     @Test
     void citationVerifierShouldVerifyRealQuoteAndRejectHallucination() {
         LawSearchHit hit = LawSearchHit.builder()
@@ -275,6 +285,7 @@ class LawRagCoreTest {
         assertThat(sameWithKw.bool().should()).hasSize(2);
     }
 
+    /** 验证查询改写 JSON 解析：围栏剥离、ARTICLE_LOOKUP/FACT_SEARCH 意图硬边界隔离及旧格式向后兼容 */
     @Test
     void queryRewriteResponseParserShouldHandleIntentRoutingAndBackwardCompatibility() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
@@ -318,6 +329,7 @@ class LawRagCoreTest {
         assertThat(blankRewrite.rewrittenQuery()).isEqualTo("刑法312条什么意思");
     }
 
+    /** 验证 Self-Query 3 条中文法名边界规则：未收录短路、书名号引用单行解释保留以及近名法典严格隔离 */
     @Test
     void selfQueryCatalogMatcherShouldIsolateSiblingCodesAndKeepInterpretations() {
         LawDocEntity xingfa = docEntity("LAW_XINGFA", "中华人民共和国刑法");
@@ -355,6 +367,7 @@ class LawRagCoreTest {
                 .containsExactly("LAW_HTF");
     }
 
+    /** 验证加权 RRF 融合：精确条号直查路稳居首位、ARTICLE_LOOKUP 下 BM25 1.5x 提权与 FACT_SEARCH 等权行为 */
     @Test
     void weightedRrfAndExactArticleLaneShouldGuaranteeAdmissionAndBoostBm25ForLookup() {
         Map<String, Double> lookupScores = new HashMap<>();
@@ -380,6 +393,7 @@ class LawRagCoreTest {
         assertThat(factScores.get("BM25_TOP1")).isEqualTo(factScores.get("KNN_TOP1"));
     }
 
+    /** 构造目录匹配单元测试用的轻量 {@link LawDocEntity} 样例 */
     private static LawDocEntity docEntity(String code, String name) {
         LawDocEntity e = new LawDocEntity();
         e.setLawCode(code);
@@ -387,6 +401,7 @@ class LawRagCoreTest {
         return e;
     }
 
+    /** 验证《宪法》长序言及第一条前内容完整归入“题注与文首”（0 损耗）且超 2000 字时按通用上限自动续拆 */
     @Test
     void constitutionPreambleShouldBePreservedWithZeroLossAndParagraphChildren() {
         String constitutionSample = """
@@ -441,6 +456,7 @@ class LawRagCoreTest {
         assertThat(rLongFront.getCharLossRate()).isEqualTo(0.0);
     }
 
+    /** 验证裁判文书与执法指引不被正文引用的法条劫持，且公文 2 级标题栈继承上位路径防空壳父块 */
     @Test
     void caseAndGuidelineShouldNeverBeHijackedByQuotedLawArticles() {
         String judgment = """
@@ -497,6 +513,7 @@ class LawRagCoreTest {
                 .doesNotContain("第八十二条");
     }
 
+    /** 验证司法解释按正式条文覆盖率自适应路由（仅偶发引条的批复自动走公文标题树切片） */
     @Test
     void interpretationShouldRouteBetweenStatuteAndGuidelineByCoverage() {
         String replyInterpretation = """
@@ -517,6 +534,7 @@ class LawRagCoreTest {
                 .doesNotContain("第三百零三条");
     }
 
+    /** 验证短文档全文保留及长序言文档首/中/尾行边界对齐分层采样能绕开序言直击中间正文并控住预算 */
     @Test
     void stratifiedSamplingShouldCaptureHeadMiddleAndTailBeyondLongPreamble() {
         String shortDoc = "第一章 总则\n第一条 本法适用于短期测试。";
@@ -547,6 +565,7 @@ class LawRagCoreTest {
         assertThat(sample.length()).isLessThan(2800);
     }
 
+    /** 验证全文 0ms 结构指纹提取与确定性降级分类器对 STATUTE/CASE/GUIDELINE/INTERPRETATION 四类文档的准确路由 */
     @Test
     void fingerprintAndHeuristicFallbackShouldAccuratelyRouteAllFourDocTypes() {
         // 1. 长序言成文法 -> STATUTE
@@ -600,6 +619,7 @@ class LawRagCoreTest {
                 .isEqualTo("INTERPRETATION");
     }
 
+    /** 验证 HTML 表格展平引擎还原多级表头/rowspan/colspan、自动缝合跨页断表并保留【图表说明】 */
     @Test
     void htmlTableFlattenerShouldResolveRowspanColspanAndStitchCrossPageTables() {
         String twoPageHtml = """
@@ -648,6 +668,7 @@ class LawRagCoreTest {
         assertThat(lines).anyMatch(l -> l.startsWith("【图表说明】") && l.contains("法制审核"));
     }
 
+    /** 验证 DOCX 解析按阅读顺序穿插提取段落与原生表格，并确定性还原 vMerge 纵向合并单元格 */
     @Test
     void docxParserShouldExtractParagraphsAndMergedNativeTablesInOrder() throws IOException {
         byte[] docxBytes;
@@ -683,6 +704,7 @@ class LawRagCoreTest {
         assertThat(lines.get(3)).isEqualTo("二、附则执行说明");
     }
 
+    /** 验证 PDF 逐页轻量矢量预检：纯电子文字页零成本直出，仅含表格框线页路由至视觉解析器 */
     @Test
     void pdfPerPagePrecheckShouldSkipPlainTextPageAndRouteTablePageToVisualParser() throws IOException {
         byte[] pdfBytes;
@@ -739,6 +761,7 @@ class LawRagCoreTest {
         assertThat(result).contains("【表格记录】项目：赌资较大 | 标准：500元以上");
     }
 
+    /** 验证 DOCX/纯文本无样式目录块整块剥离（不误删正文真实序言/章节标题）及与切片器串联 0 失真 */
     @Test
     void docxParserShouldStripPlainTextTocBlockWithoutSwallowingRealPreambleOrHeadings() throws IOException {
         byte[] constitutionDocx;
@@ -799,6 +822,7 @@ class LawRagCoreTest {
         assertThat(kept).doesNotContain("目 录").contains("序 言\n中国是世界上历史最悠久的国家之一");
     }
 
+    /** 验证 PDF 动态跨页页眉页脚识别：紧凑排版边缘正文不被误砍，跨页重复高页眉与变化页码页脚精准剔除 */
     @Test
     void pdfAdaptiveHeaderFooterShouldPreserveCompactBodyAndStripTallRepeatedHeaders() throws IOException {
         LawDocParser parser = new LawDocParser();
@@ -873,6 +897,7 @@ class LawRagCoreTest {
                 .contains("Substantive body sentence on section 4.");
     }
 
+    /** 验证 24 页全表 PDF 分批并发全量视觉解析（不截断）、失败自动重试与重试仍败页显式告警上报 */
     @Test
     void pdfVisualParserShouldParseAllPagesConcurrentlyWithRetryAndExplicitFailureReport() throws IOException {
         // 构造 24 页（超过原 20 页限制）全部带表格框线的 PDF，验证：
@@ -946,6 +971,7 @@ class LawRagCoreTest {
         }
     }
 
+    /** 验证通用递归字符贪心分块在散文/长判决/展平表格/短尾去重/纯顿号/英文空格/短首块及“之十”序数上的全场景边界行为 */
     @Test
     void recursiveCharacterPackingShouldProduceBalancedChunksWithoutTinyShardsAcrossGenres() {
         // 1. 多短段 + 长段混合散文（模拟宪法序言/前言等）：应贪心合并为均匀语义块，绝不出现二三十字孤立碎片
@@ -1047,6 +1073,7 @@ class LawRagCoreTest {
         assertThat(seqSub11).isGreaterThan(seqSub10).isLessThan(101.0);
     }
 
+    /** 验证成文法 4 级编/分编栈、≤450 字多款短条不拆分、长条末短款回并、独立顶层附则及后置附件独立切分 */
     @Test
     void statuteShouldHandleSubPartsAppendicesShortClauseIntactnessAndPlainClausePacking() {
         String complexStatute = """
@@ -1117,6 +1144,7 @@ class LawRagCoreTest {
                 .doesNotContain("第1款");
     }
 
+    /** 验证 PDF 断行缝合对标题/多行括号题注的保护、多编法典重复章名目录防中途误退出及超长判决书父块 2000 字封顶 */
     @Test
     void parserShouldProtectPdfHeadingsBalancedParensAndMultiPartPlainTocAndOversizedCaseParents() {
         LawDocParser parser = new LawDocParser();

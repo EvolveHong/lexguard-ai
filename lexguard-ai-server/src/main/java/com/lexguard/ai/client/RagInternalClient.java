@@ -12,8 +12,13 @@ import org.springframework.web.client.RestClient;
 import java.util.List;
 
 /**
- * 【平面一：微服务内部 RPC 客户端】供 8081 Workflow / Eval 确定性调用 rag-server (8084)：
- * 检索法条、反查校验 law_id、以及统一调用 8084 独占的 text-embedding-v4 向量化接口。
+ * 【平面一：微服务内部 RPC 客户端】供 8081 Workflow 管线与离线评测模块确定性调用 {@code rag-server (8084)}：
+ * <ul>
+ *     <li>现行有效法条混合检索（BM25 + 向量 + Rerank）；</li>
+ *     <li>法条引用真值反查与 {@code law_id} 绑定（零幻觉法条校验红线）；</li>
+ *     <li>统一代理调用 8084 独占管理的 {@code text-embedding-v4} 1024 维文本向量化服务（供 ES 语义去重使用）。</li>
+ * </ul>
+ * 所有方法均内置网络/服务异常兜底降级，确保检索侧短暂不可用时不拖垮笔录分析主流程。
  */
 @Slf4j
 @Component
@@ -25,6 +30,15 @@ public class RagInternalClient {
         this.ragRestClient = ragRestClient;
     }
 
+    /**
+     * 调用 {@code rag-server} 执行现行法条混合检索。
+     *
+     * @param query         检索关键词或案情摘要
+     * @param recentHistory 可选历史对话片段（配合 {@code enableRewrite=true} 做指代消解与查询改写）
+     * @param topK          期望返回的最高相关法条条数
+     * @param enableRewrite 是否启用 Query 改写增强
+     * @return 包含改写链路与命中法条列表的检索追踪对象；下游异常时降级返回空结果集
+     */
     public RagContractDtos.LawSearchTraceDto search(String query, List<String> recentHistory, int topK, boolean enableRewrite) {
         try {
             ApiResponse<RagContractDtos.LawSearchTraceDto> resp = ragRestClient.post()
@@ -52,6 +66,11 @@ public class RagInternalClient {
                 .build();
     }
 
+    /**
+     * 对大模型输出的法条出处执行权威反查校验，绑定现行法条库的真实 {@code law_id}、条号与官方原文。
+     * <p>
+     * 若下游不可用，保守降级返回 {@code verified=false, reason="RAG_UNAVAILABLE"}，绝不放行未经证实的法条引用。
+     */
     public RagContractDtos.LawCitationVerifyDto verifyCitation(String legalSource, List<RagContractDtos.LawSearchHitDto> candidates) {
         try {
             ApiResponse<RagContractDtos.LawCitationVerifyDto> resp = ragRestClient.post()
@@ -73,6 +92,9 @@ public class RagInternalClient {
         return RagContractDtos.LawCitationVerifyDto.builder().verified(false).reason("RAG_UNAVAILABLE").build();
     }
 
+    /**
+     * 单条文本向量化便捷封装（底层复用批量接口），空文本直接返回空向量。
+     */
     public List<Float> embed(String text) {
         if (text == null || text.isBlank()) {
             return List.of();
@@ -81,6 +103,11 @@ public class RagInternalClient {
         return batch.isEmpty() ? List.of() : batch.getFirst();
     }
 
+    /**
+     * 批量请求 {@code rag-server} 获取 1024 维稠密向量（用于写入 ES {@code summary_vector} 支持语义相似度去重）。
+     * <p>
+     * 异常时静默返回空集合，由上层存储服务降级使用 MD5 精确指纹去重。
+     */
     public List<List<Float>> embedBatch(List<String> texts) {
         if (texts == null || texts.isEmpty()) {
             return List.of();

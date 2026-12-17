@@ -18,20 +18,37 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+/**
+ * {@code lexguard-mcp-server} 网关核心安全与数据裁剪契约单元测试。
+ * <p>
+ * 通过 Mock {@link McpDownstreamClient} 在无外部 8083/8084 服务依赖下验证纯薄网关的关键不变式：
+ * 涉密工具的 JWT 强校验与原样透传、法条检索响应的 Token 字段裁剪与 Self-Query 缺库提示透传。
+ */
 class McpGatewayTest {
 
+    /**
+     * 每个用例结束后强制清空线程安全上下文，避免测试线程复用导致前序用例的身份状态串入后续用例。
+     */
     @AfterEach
     void tearDown() {
         PoliceContextHolder.clear();
     }
 
+    /**
+     * 场景：涉密业务工具的身份守卫与下游 JWT 透传（以 {@code queryPersonZoneStatus} 为例）。
+     * 核心断言：
+     * 1) 未写入 PoliceContextHolder 时直接抛出 {@link SecurityException} 拒绝访问，不触发任何下游调用；
+     * 2) 写入合法民警主体与原始 JWT 后，工具将原始令牌原样透传给下游 8083 客户端，并完整返回 8083 的 ABAC 拦截响应。
+     */
     @Test
     void businessToolsShouldRejectMissingJwtAndForwardValidJwt() {
         McpDownstreamClient downstream = Mockito.mock(McpDownstreamClient.class);
         PoliceMcpTools tools = new PoliceMcpTools(downstream);
 
+        // 1. 无身份上下文调用涉密工具必须立刻抛出 SecurityException
         assertThrows(SecurityException.class, () -> tools.queryPersonZoneStatus("C002"));
 
+        // 2. 注入已验签民警身份与原始 JWT，验证原样透传给 8083 且正确回传 ABAC 拦截结果
         PolicePrincipal principal = new PolicePrincipal(
                 "P10086", "张警官", "ORG_CHENGDONG", "城东派出所", "3301/330102",
                 List.of(PolicePrincipal.ROLE_HANDLER), null
@@ -45,6 +62,12 @@ class McpGatewayTest {
         verify(downstream).queryPersonZoneStatus("jwt-token-xyz", "C002");
     }
 
+    /**
+     * 场景：现行法条检索工具（{@code searchActiveLaws}）面向 LLM 的输出裁剪与 Self-Query 精确查条透传。
+     * 核心断言：
+     * 1) 案情检索返回结果保留权威条文核心字段（如 articleNo），严格剔除 bm25Rank / rrfScore 等调试排序字段以节省 Token；
+     * 2) 明确指定法名与条号（ARTICLE_LOOKUP）时，参数精准透传至 8084，且将 8084 返回的 queryType 与 filterNote（缺库说明）透传给 8081 大模型防止幻觉。
+     */
     @Test
     @SuppressWarnings("unchecked")
     void searchActiveLawsShouldTrimDebugRankFieldsForLlm() {
@@ -70,6 +93,7 @@ class McpGatewayTest {
                         .build()
         );
 
+        // 1. 验证普通案情检索：保留权威条号，且 bm25Rank / rrfScore 调试字段已被裁剪
         PoliceMcpTools tools = new PoliceMcpTools(downstream);
         Map<String, Object> res = tools.searchActiveLaws("为赌博提供条件", null, null);
         List<Map<String, Object>> laws = (List<Map<String, Object>>) res.get("laws");
@@ -78,7 +102,7 @@ class McpGatewayTest {
         assertFalse(laws.getFirst().containsKey("bm25Rank"));
         assertFalse(laws.getFirst().containsKey("rrfScore"));
 
-        // 验证 ARTICLE_LOOKUP 场景下 lawName / articleNo 透传给 8084 Self-Query，并将 filterNote 明确返回给 8081 大模型
+        // 2. 验证 ARTICLE_LOOKUP 场景下 lawName / articleNo 透传给 8084 Self-Query，并将 filterNote 明确返回给 8081 大模型
         when(downstream.searchActiveLaws("刑事诉讼法第二百九十二条", 5, "刑事诉讼法", "第二百九十二条")).thenReturn(
                 RagContractDtos.LawSearchTraceDto.builder()
                         .rawQuery("刑事诉讼法第二百九十二条")

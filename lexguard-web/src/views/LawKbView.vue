@@ -1,18 +1,42 @@
 <script setup>
+/**
+ * 模块 3：法律知识库管理 & 混合检索精排实验室视图
+ *
+ * 模块职责：
+ * - 顶部 KPI：实时总览 MySQL 法规版本分布与 ES 父块/1024 维向量子块库存；
+ * - 法规生命周期管理：上传 .txt/.md/.docx/.pdf 原件 → 异步解析切片落 DRAFT（2 秒轮询跟踪）→ 条号连续性审计与草稿在线修补 → MD5 增量 Diff 零空窗发布入 ES → 分级安全删除；
+ * - 混合检索实验室：可视化追踪 Query Rewrite → 精确条号直查 + BM25 + kNN → RRF 融合 → qwen3-rerank 全链路指标；
+ * - 父子切片与向量浏览器：树状检视父条文、MD5 增量指纹及关联子块的 1024 维向量前 6 维预览。
+ *
+ * 对接微服务：
+ * - lexguard-rag-server (:8084)：`/api/law/list`、`/api/law/stats`、`/api/law/upload`、`/api/law/publish/{docId}`、
+ *   `/api/law/{docId}/chunks`、`/api/law/{docId}/parents`、`/api/law/{docId}`、`/api/law/search`。
+ */
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue';
 import { apiJson } from '../api/client';
 
+// ==================== 法规版本列表、统计与切片浏览状态 ====================
+/** 全部法规文档版本列表（含 ACTIVE / DRAFT / DEPRECATED / PARSING / PARSE_FAILED） */
 const lawDocs = ref([]);
+/** MySQL 法规版本统计与 ES 父子索引统计 KPI 对象 */
 const lawStats = ref(null);
+/** 当前在下方浏览器中检视的法规版本完整父子切片树 */
 const chunkInspect = ref(null);
+/** 父块浏览器本地关键字过滤词（按条号/编章/正文/parentId 即时过滤） */
 const chunkFilter = ref('');
+/** 上传、发布或删除等写操作互斥锁，防止并发重复点击 */
 const lawBusy = ref(false);
+/** 法规操作结果横幅文案与语义样式（ok | info | danger） */
 const lawUploadMsg = ref('');
 const lawUploadMsgType = ref('ok');
+/** 原生文件选择输入框 DOM 引用 */
 const lawFileInput = ref(null);
+/** 刚提交异步解析任务的 docId；轮询检测到其转为 DRAFT 或 PARSE_FAILED 时自动展开反馈 */
 const pendingInspectDocId = ref(null);
+/** 异步解析状态 2 秒周期轮询定时器句柄 */
 let parsingPollTimer = null;
 
+/** 法规文档上传元信息表单（docType 默认 AUTO，由 8084 后端大模型自动判别法典/司法解释/指引/案例） */
 const lawForm = reactive({
   lawCode: 'LAW_ZAGL_CF',
   lawName: '中华人民共和国治安管理处罚法',
@@ -21,6 +45,7 @@ const lawForm = reactive({
   effectiveDate: '2026-07-01'
 });
 
+/** 文档结构类型枚举转中文展示文案 */
 const docTypeLabels = {
   AUTO: 'AI 自动识别中',
   STATUTE: '成文法',
@@ -29,6 +54,8 @@ const docTypeLabels = {
   CASE: '判决书/指导案例'
 };
 
+// ==================== 混合检索精排实验室状态 ====================
+/** 混合检索入参（口语问句、是否开启 Query Rewrite、Top-K）及全链路检索 Trace 结果 */
 const lawSearch = reactive({
   query: '帮别人提供场地打牌抽水怎么罚？',
   rewrite: true,
@@ -37,6 +64,7 @@ const lawSearch = reactive({
   trace: null
 });
 
+/** 根据 Query Rewrite 识别出的查询意图类型返回徽章颜色类名 */
 const queryTypeBadgeClass = (qt) => {
   if (qt === 'ARTICLE_LOOKUP') return 'badge-amber';
   if (qt === 'FACT_SEARCH') return 'badge-blue';
@@ -44,6 +72,7 @@ const queryTypeBadgeClass = (qt) => {
   return 'badge-gray';
 };
 
+/** 根据查询意图枚举返回可读说明文案（查法典条号 / 案情检索 / 改写降级 / 未开改写） */
 const queryTypeLabel = (qt) => {
   if (qt === 'ARTICLE_LOOKUP') return 'ARTICLE_LOOKUP (查法典/条号)';
   if (qt === 'FACT_SEARCH') return 'FACT_SEARCH (案情检索)';
@@ -52,6 +81,8 @@ const queryTypeLabel = (qt) => {
   return qt || '';
 };
 
+// ==================== DRAFT 草稿父条文在线修补弹窗状态 ====================
+/** 仅允许针对 DRAFT 草稿态法规修改或手动补录缺失条文（已发布版本不可变） */
 const draftEditModal = reactive({
   visible: false,
   isNew: false,
@@ -62,6 +93,7 @@ const draftEditModal = reactive({
   saving: false
 });
 
+/** 切片浏览器过滤后的父块列表：支持按条号、编标题、章标题、正文及 parentId 模糊筛选 */
 const filteredInspectParents = computed(() => {
   if (!chunkInspect.value || !chunkInspect.value.parents) return [];
   const kw = chunkFilter.value.trim();
@@ -75,6 +107,7 @@ const filteredInspectParents = computed(() => {
   );
 });
 
+/** 停止异步解析状态轮询定时器 */
 function stopParsingPoll() {
   if (parsingPollTimer) {
     clearInterval(parsingPollTimer);
@@ -82,6 +115,11 @@ function stopParsingPoll() {
   }
 }
 
+/**
+ * 同步异步解析轮询状态：
+ * - 只要法规列表中存在 `PARSING` 中的任务，即维持每 2 秒拉取一次进度；
+ * - 一旦所有文档均离开 `PARSING` 态，立即清除定时器避免无效请求。
+ */
 function syncParsingPolling(docs) {
   const hasParsing = docs.some(d => d.status === 'PARSING');
   if (hasParsing && !parsingPollTimer) {
@@ -91,6 +129,12 @@ function syncParsingPolling(docs) {
   }
 }
 
+/**
+ * 并行加载法规版本列表与 MySQL/ES 统计 KPI，并驱动异步解析完成自动反馈：
+ * - 若有待跟进的 `pendingInspectDocId` 刚完成解析（转为 DRAFT），自动播报切片与失真率并打开其切片浏览器；
+ * - 若转为 PARSE_FAILED，则弹出红色错误横幅展示失败原因；
+ * - 首次进入页面尚未选中任何版本时，默认选中首个非解析中版本展开切片预览。
+ */
 async function loadLawDocs() {
   try {
     const [docs, stats] = await Promise.all([
@@ -126,10 +170,16 @@ async function loadLawDocs() {
   }
 }
 
+/** 加载指定法规版本的完整父子切片树及 ES 1024 维向量预览 */
 async function inspectLawChunks(docId) {
   chunkInspect.value = await apiJson(`/api/law/${docId}/chunks`);
 }
 
+/**
+ * 打开 DRAFT 草稿条文在线编辑/补录弹窗：
+ * - 传入 parent 对象时为编辑现有父条文，传入 null 时为手动补录审计缺失条文；
+ * - 严格拦截非 DRAFT 状态（ACTIVE / DEPRECATED 已发布版本不可变，保障法条溯源严谨性）。
+ */
 function openDraftParentModal(parent) {
   if (!chunkInspect.value || chunkInspect.value.doc.status !== 'DRAFT') {
     alert('仅 DRAFT 草稿状态允许编辑或补录条文，已发布版本不可变');
@@ -151,6 +201,7 @@ function openDraftParentModal(parent) {
   draftEditModal.visible = true;
 }
 
+/** 保存 DRAFT 草稿条文修改或补录；后端将重算 MD5 articleHash 并刷新条号连续性审计告警 */
 async function saveDraftParent() {
   if (!chunkInspect.value) return;
   if (!draftEditModal.articleNo.trim() || !draftEditModal.fullText.trim()) {
@@ -182,6 +233,7 @@ async function saveDraftParent() {
   }
 }
 
+/** 从当前 DRAFT 草稿中删除指定父条文，并联动刷新审计状态与版本统计 */
 async function deleteDraftParent(parentId) {
   if (!chunkInspect.value || chunkInspect.value.doc.status !== 'DRAFT') return;
   if (!confirm(`确认从当前 DRAFT 草稿中删除父条文 ${parentId} 吗？`)) return;
@@ -200,6 +252,11 @@ async function deleteDraftParent(parentId) {
   }
 }
 
+/**
+ * 上传法律文档原件至 RAG 微服务(:8084) 执行 4 步解析与父子切片：
+ * - 若后端返回 `status === 'PARSING'`（异步隔离线程池受理），记录 `pendingInspectDocId` 并启动 2 秒轮询；
+ * - 若后端同步直落 `DRAFT`，立即刷新列表并打开父子切片浏览器预览。
+ */
 async function uploadLawFile() {
   const file = lawFileInput.value?.files?.[0];
   if (!file) {
@@ -218,11 +275,13 @@ async function uploadLawFile() {
     fd.append('file', file);
     const data = await apiJson('/api/law/upload', { method: 'POST', body: fd });
     if (data.status === 'PARSING') {
+      // 异步解析模式：登记待跟踪 docId，交由 loadLawDocs 的轮询闭环自动播报完成并展开切片
       pendingInspectDocId.value = data.docId;
       lawUploadMsgType.value = 'info';
       lawUploadMsg.value = `已受理异步解析任务（docId=${data.docId}），后台双隔离线程池正在全量解析、智能路由与父子切片，页面每 2 秒自动刷新...`;
       await loadLawDocs();
     } else {
+      // 同步解析完成兜底分支
       const typeLabel = docTypeLabels[data.docType] || data.docType;
       lawUploadMsgType.value = 'ok';
       lawUploadMsg.value = `切片落 DRAFT 成功：docId=${data.docId}，策略【${typeLabel}】，切出 ${data.articleCount} 条父块 / ${data.childCount} 个子块，失真率 ${data.charLossRate}%`;
@@ -236,6 +295,11 @@ async function uploadLawFile() {
   }
 }
 
+/**
+ * 执行零空窗 MD5 增量 Diff 发布：
+ * 后端按条文 `articleHash` 对比旧现行版——未改条文直接复用已有 1024 维向量，仅对新增/修订条文计算 Embedding，
+ * 并在新版本入 ES 完成后统一软废止旧版本文档，保证检索全程零空窗。
+ */
 async function publishLaw(docId) {
   lawBusy.value = true;
   try {
@@ -251,6 +315,11 @@ async function publishLaw(docId) {
   }
 }
 
+/**
+ * 分级删除法规版本：
+ * - 未入 ES 的草稿/解析中/失败版本（isNonIndexed=true）直接安全删除；
+ * - 已入 ES 的 ACTIVE / DEPRECATED 版本弹出高危二次确认，并以 `force=true` 联动清理 MySQL 与 ES 向量索引。
+ */
 async function deleteLawDoc(doc) {
   const isNonIndexed = ['DRAFT', 'PARSING', 'PARSE_FAILED'].includes(doc.status);
   const tip = isNonIndexed
@@ -276,6 +345,7 @@ async function deleteLawDoc(doc) {
   }
 }
 
+/** 调用 RAG 服务(:8084) 执行可观测混合检索与精排，并展示全链路召回 Trace */
 async function runLawSearch() {
   if (!lawSearch.query.trim()) return;
   lawSearch.loading = true;
@@ -287,11 +357,13 @@ async function runLawSearch() {
 }
 
 onMounted(loadLawDocs);
+// 组件销毁时确保清理异步解析轮询定时器
 onUnmounted(stopParsingPoll);
 </script>
 
 <template>
   <section>
+    <!-- 顶部 KPI 总览条：MySQL 法规版本统计与 ES 父子向量库统计 -->
     <div class="kpi-strip" v-if="lawStats">
       <div class="kpi-card">
         <div class="kpi-label">MySQL 法规版本总数</div>
@@ -320,6 +392,7 @@ onUnmounted(stopParsingPoll);
     </div>
 
     <div class="grid-equal">
+      <!-- 左上：法律文档上传、异步解析状态跟踪与 Diff 零空窗版本管理 -->
       <div class="card">
         <div class="card-header">
           <h3 class="card-title">法律文档 4 步切片 &amp; 零空窗版本发布（8084 独立 RAG 微服务）</h3>
@@ -390,6 +463,7 @@ onUnmounted(stopParsingPoll);
         </table>
       </div>
 
+      <!-- 右上：混合检索精排实验室（Rewrite + 精确条号 + BM25 + kNN + RRF + Rerank Trace） -->
       <div class="card">
         <div class="card-header">
           <h3 class="card-title">混合检索精排实验室（Rewrite → BM25+kNN → RRF → qwen3-rerank）</h3>

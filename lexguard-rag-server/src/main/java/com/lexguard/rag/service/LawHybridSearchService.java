@@ -49,17 +49,27 @@ import java.util.Set;
 @RequiredArgsConstructor
 public class LawHybridSearchService {
 
+    /** 单路（BM25 / kNN）子块召回条数上限 */
     private static final int RECALL_TOP_N = 30;
+    /** RRF 融合后送往 mget 回表与 Rerank 精排的父条文候选池上限 */
     private static final int RRF_TOP_N = 20;
+    /** 标准 RRF 平滑常数 K，压低头部单路极端排名波动 */
     private static final double RRF_K = 60.0;
+    /** 常规案情检索（FACT_SEARCH）下的 BM25 路权重 */
     private static final double RRF_BM25_WEIGHT_DEFAULT = 1.0;
+    /** 定向查法条（ARTICLE_LOOKUP）下的 BM25 路加权系数（强化精确法名/条号词法信号） */
     private static final double RRF_BM25_WEIGHT_LOOKUP = 1.5;
+    /** kNN 语义向量路 RRF 权重 */
     private static final double RRF_KNN_WEIGHT = 1.0;
+    /** 精确条号直查路命中的保送加分（约等于双路同获第 1 名的 RRF 贡献，稳居候选池头部） */
     private static final double RRF_EXACT_ARTICLE_BOOST = 2.0 / (RRF_K + 1.0);
+    /** 现行有效法条状态常量 */
     private static final String STATUS_ACTIVE = "ACTIVE";
 
+    /** 定向查法条场景传给 qwen3-rerank 的相关性判别指令 */
     private static final String RERANK_INSTRUCT_LOOKUP =
             "精准定位问句所指特定法律及具体条号的条文原文及其对应司法解释；法律名称不一致（如刑法与刑事诉讼法）或条号无关的条文必须判定为不相关。";
+    /** 案情事实检索场景传给 qwen3-rerank 的相关性判别指令 */
     private static final String RERANK_INSTRUCT_FACT =
             "检索与公安办案问句的案情事实、行为要件或法律问题最相关的现行有效法条与司法解释；若问句明确指定了法律名称或条号，不同法律或无关条文应判为低相关性。";
 
@@ -69,10 +79,24 @@ public class LawHybridSearchService {
     private final BailianEmbeddingClient embeddingClient;
     private final BailianRerankerClient rerankerClient;
 
+    /**
+     * 法律混合检索便捷重载（不带调用方直填目标法名/条号，适用于前端演练台等自然语言提问入口）。
+     */
     public LawSearchTrace search(String rawQuery, List<String> recentTurns, int topK, boolean enableRewrite) {
         return search(rawQuery, recentTurns, topK, enableRewrite, null, null);
     }
 
+    /**
+     * 执行完整法律垂直混合检索与精排流水线，返回全过程可观测 {@link LawSearchTrace}。
+     *
+     * @param rawQuery              原始自然语言问句
+     * @param recentTurns           最近多轮对话历史（供改写模块做指代消解）
+     * @param topK                  期望返回的最终条文数（<=0 时默认 5）
+     * @param enableRewrite         是否开启 qwen-flash 意图分流与忠实改写
+     * @param callerTargetLawName   调用方直填的目标法名（如 MCP 工具传参，开启零改写直通 Self-Query）
+     * @param callerTargetArticleNo 调用方直填的目标条号
+     * @return 含各路召回指标、过滤说明、耗时与最终 Top-K 父条文的追踪结果
+     */
     public LawSearchTrace search(String rawQuery,
                                  List<String> recentTurns,
                                  int topK,
@@ -143,7 +167,7 @@ public class LawHybridSearchService {
         List<Query> activeFilters = new ArrayList<>(buildTripleExpirationFilters(today));
         boolean isArticleLookup = BailianQueryRewriteClient.QUERY_TYPE_ARTICLE_LOOKUP.equals(queryType);
 
-        // Self-Query 确定性法典范围对齐（仅 ARTICLE_LOOKUP 且明确指定了法名时触发）
+        // 若知识库无对应法典，直接短路返回空并写入明确说明，严禁拿近名法典同条号滥竽充数
         if (isArticleLookup && targetLawName != null && !targetLawName.isBlank()) {
             List<String> matchedLawCodes = resolveMatchedLawCodes(targetLawName, todayDate);
             if (matchedLawCodes != null) {
@@ -189,6 +213,7 @@ public class LawHybridSearchService {
             log.warn("BM25 recall failed: {}", e.getMessage());
         }
 
+        // kNN 向量路使用法言法语改写文本向量化；异常时单路降级为纯 BM25，不阻断整体召回
         try {
             List<Float> queryVec = embeddingClient.embed(rewrittenQuery);
             if (!queryVec.isEmpty()) {
@@ -329,6 +354,9 @@ public class LawHybridSearchService {
         return new ArrayList<>(matchedCodes);
     }
 
+    /**
+     * 校验单条法规标题是否与归一化核心目标法名匹配（落地 3 条中文法名边界规则：精确相等 / 前缀扩展 / 书名号引用）。
+     */
     static boolean matchesLawTitle(String docLawName, String coreTarget) {
         if (docLawName == null || docLawName.isBlank() || coreTarget == null || coreTarget.isBlank()) {
             return false;
@@ -342,6 +370,7 @@ public class LawHybridSearchService {
                 || compactTitle.contains("《中华人民共和国" + coreTarget + "》");
     }
 
+    /** 剥离书名号、空白与“中华人民共和国”国名前缀，得到用于边界对齐的核心法名 */
     private static String normalizeLawCoreName(String raw) {
         if (raw == null) {
             return "";
@@ -363,6 +392,7 @@ public class LawHybridSearchService {
         try {
             List<Query> filters = new ArrayList<>(activeFilters);
             filters.add(Query.of(q -> q.term(t -> t.field("article_no").value(targetArticleNo))));
+            // 仅需父条文 _id 用于 RRF 融合保送，关闭 _source 返回以降低网络开销
             SearchResponse<LawParentChunk> resp = esClient.search(s -> s
                             .index(LexGuardConstants.ES_IDX_LAW_PARENT)
                             .size(10)
@@ -382,6 +412,21 @@ public class LawHybridSearchService {
         }
     }
 
+    /**
+     * 应用层多路加权 RRF（Reciprocal Rank Fusion）融合排序，输出最多 {@value #RRF_TOP_N} 个候选父条文 ID：
+     * <ul>
+     *   <li>BM25 路贡献 {@code bm25Weight / (60 + rank)}（{@code ARTICLE_LOOKUP} 下权重提升至 1.5）；</li>
+     *   <li>kNN 路贡献 {@code 1.0 / (60 + rank)}；</li>
+     *   <li>精确条号直查路（{@code exactParentIds}）叠加保送分 {@value #RRF_EXACT_ARTICLE_BOOST} 并优先占位进入 Top-20。</li>
+     * </ul>
+     *
+     * @param exactParentIds   精确条号直查命中的父条文 ID 列表
+     * @param bm25RankByParent BM25 路去重父条文秩次映射
+     * @param knnRankByParent  kNN 路去重父条文秩次映射
+     * @param isArticleLookup  是否为定向查法条场景
+     * @param outRrfScores     输出参数：回写每个候选 parentId 的累计 RRF 总分
+     * @return 按融合得分截取的 Top-20 父条文 ID 列表
+     */
     public static List<String> mergeTopParentIds(List<String> exactParentIds,
                                                  Map<String, Integer> bm25RankByParent,
                                                  Map<String, Integer> knnRankByParent,
@@ -422,6 +467,10 @@ public class LawHybridSearchService {
         return new ArrayList<>(merged);
     }
 
+    /**
+     * 构造检索期强制生效的三重过期过滤条件（与每日定时翻转任务构成双保险）：
+     * {@code status == ACTIVE} 且 {@code effective_date <= today} 且 {@code expire_date >= today}。
+     */
     private List<Query> buildTripleExpirationFilters(String today) {
         return List.of(
                 Query.of(q -> q.term(t -> t.field("status").value(STATUS_ACTIVE))),
@@ -430,6 +479,10 @@ public class LawHybridSearchService {
         );
     }
 
+    /**
+     * 在 ES {@code lg_law_child} 上执行 IK BM25 词法扩展召回（排除大体积 {@code embedding} 字段降低传输开销），
+     * 并将命中子块按父条文首次命中顺序折叠为连续秩次。
+     */
     private Map<String, Integer> recallBm25(String rawQuery,
                                             String rewrittenQuery,
                                             List<String> keywords,
@@ -445,6 +498,11 @@ public class LawHybridSearchService {
         return extractDedupedParentRanks(resp.hits().hits());
     }
 
+    /**
+     * 构造 BM25 Query Expansion 布尔查询：
+     * 并列纳入 {@code rewrittenQuery}(1.0)、与改写不同的 {@code rawQuery}(1.0) 以及高权重 {@code keywords}(2.0x boost)，
+     * {@code minimum_should_match=1} 兼顾口语扩展召回与原始精准词保护。
+     */
     public static Query buildBm25MustQuery(String rawQuery, String rewrittenQuery, List<String> keywords) {
         String raw = rawQuery == null ? "" : rawQuery.trim();
         String rewritten = rewrittenQuery == null ? "" : rewrittenQuery.trim();
@@ -473,6 +531,10 @@ public class LawHybridSearchService {
         }));
     }
 
+    /**
+     * 在 ES {@code lg_law_child} 上执行 1024 维余弦 kNN 语义向量召回，前置下推三重过期与法典范围 Filter，
+     * 并将候选探索数 {@code numCandidates} 设为 {@code 2 * RECALL_TOP_N} 以提升 HNSW 近似近邻召回率。
+     */
     private Map<String, Integer> recallKnn(List<Float> queryVec, List<Query> filters) throws IOException {
         SearchResponse<LawChildChunk> resp = esClient.search(s -> s
                         .index(LexGuardConstants.ES_IDX_LAW_CHILD)
@@ -508,6 +570,14 @@ public class LawHybridSearchService {
         return rankMap;
     }
 
+    /**
+     * 通过 ES {@code mget} 批量回表拉取候选完整父条文，并执行两重防线兜底：
+     * <ol>
+     *   <li>再次校验 {@code status=ACTIVE} 及 {@code [effectiveDate, expireDate]} 区间，杜绝脏数据漏出；</li>
+     *   <li>按 {@code lawCode#articleNo} 合并去重并优先保留 {@code effectiveDate} 最新版本，
+     *       彻底消除零空窗版本切换毫秒级双 ACTIVE 重叠窗口内的重复法条。</li>
+     * </ol>
+     */
     private List<LawParentChunk> fetchActiveParentsDeduped(List<String> parentIds, String today) {
         try {
             MgetResponse<LawParentChunk> mget = esClient.mget(m -> m

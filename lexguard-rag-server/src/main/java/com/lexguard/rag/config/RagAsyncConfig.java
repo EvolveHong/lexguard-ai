@@ -20,9 +20,16 @@ import java.util.concurrent.ThreadPoolExecutor;
 @Configuration
 public class RagAsyncConfig {
 
+    /** 文档级后台解析任务线程池 Bean 名称 */
     public static final String LAW_PARSE_EXECUTOR = "lawParseExecutor";
+    /** 单页视觉（VLM / Sidecar）并发解析线程池 Bean 名称 */
     public static final String VISUAL_PAGE_EXECUTOR = "visualPageExecutor";
 
+    /**
+     * 构建文档级解析线程池：核心 2 线程、最大 4 线程、有界队列 32。
+     * 队列满时使用 {@link ThreadPoolExecutor.AbortPolicy} 快速拒绝并由业务层将记录标为 PARSE_FAILED，
+     * 防止大量上传文件字节长期驻留堆内存导致 OOM；停机时最多等待 30 秒让在途任务平滑收尾。
+     */
     @Bean(name = LAW_PARSE_EXECUTOR)
     public ThreadPoolTaskExecutor lawParseExecutor() {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
@@ -38,6 +45,11 @@ public class RagAsyncConfig {
         return executor;
     }
 
+    /**
+     * 构建单页视觉解析并发池：线程数由 {@code lexguard.llm.visual-concurrency} 控制并钳位在 [1, 8]。
+     * 与 {@code lawParseExecutor} 物理隔离避免饥饿死锁；队列满时回退为 {@link ThreadPoolExecutor.CallerRunsPolicy}
+     * 施加自然背压，确保整份文档绝不静默丢页。
+     */
     @Bean(name = VISUAL_PAGE_EXECUTOR)
     public ThreadPoolTaskExecutor visualPageExecutor(LexGuardLlmProperties props) {
         int concurrency = Math.clamp(props.getVisualConcurrency(), 1, 8);
