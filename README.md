@@ -1,6 +1,8 @@
 # LexGuard AI · 智慧笔录法制辅助平台
 
-基于 **Vue 3 + Vite 6（独立前后端分离）** 与 **Java 21 + Spring Boot 3.5 + Spring AI 1.1 + Spring Cloud Alibaba 2025.0（Nacos）+ Redisson 3.52 + Elasticsearch 8.17(IK) + Neo4j 5.26** 落地的公安法制审讯智能辅助系统。
+> **开源声明**：本项目为个人独立从零实现的开源学习与架构演练工程（Spring AI + MCP + 法律垂直 RAG + 四微服务架构），全部采用公开法规文本与虚构测试数据，不包含任何商业或公司源码及真实敏感数据。
+
+基于 **Vue 3 + Vite 6（独立前后端分离）** 与 **Java 21 + Spring Boot 3.5 + Spring AI 1.1 + Spring Cloud Alibaba 2025.0（Nacos）+ Redisson 3.52 + Elasticsearch 8.17(IK) + Neo4j 5.26** 落地的法制审讯智能辅助系统。
 
 ## 一、前后端分离 + 四微服务标准架构（单向无环 · 存储与模型严格隔离）
 
@@ -51,9 +53,9 @@
    .\scripts\bootstrap-fresh-server.ps1 -ServerHost <新服务器IP>
    .\scripts\bootstrap-fresh-server.ps1 -ServerHost <新服务器IP> -Domain www.your-domain.com
    ```
-5. **打开工作台**：本地开发 [http://127.0.0.1:5173](http://127.0.0.1:5173) ｜ 云端演示 `http://<your-server-ip>`
+5. **打开工作台**：本地开发 [http://127.0.0.1:5173](http://127.0.0.1:5173) ｜ 生产部署 `http://<你的服务器IP或域名>`
 
-## 三、推荐实战演练路径
+## 三、核心功能体验路径
 
 1. **常驻编辑 + 事件驱动 4 层审讯分析 & 原文双侧高亮（Tab 1）**：选择 `INQ_9001` 点击「结束审讯并保存」，体验业务中台权威落盘 → Redis Streams 异步消费 → 常驻 SSE 频道连续推送：L0 `<10ms` 秒出「赌咨/诚东派出所」并支持**即时点「采纳并替换」静默落盘且 L1 完成时经 OCC 对账绝不回弹** + L1 触发「询问→讯问」语境规则 + L2 开思考检出 3万/5万 赌资矛盾并**在左侧正文同时高亮供述 A/B 双侧** + L2-B 调法律检索服务反查通过权威《治安管理处罚法》第八十二条 + L3 完整 8 章分析报告 + Trace 面板查看真实 `cached_tokens` 命中率与 `reasoning_content`；演示完毕可点顶部红色「重置演示数据」一键恢复种子态。
 2. **交错块流 Agent 问答 + 纯薄层 MCP 网关 + 统一 ABAC 越权拦截（Tab 2）**：切 `P10086 城东民警` 问 `C002 城西盗窃案`（经 `searchCases` 实体定位与业务中台实时 ABAC 精准拦截，且跨角色切换自动按 `userId:sessionId` 隔离多轮记忆）；切 `P90001 市局审核员` 重问同一句（自动两跳查详情且身份证脱敏）；问库内未收录条号可验证 Self-Query 短路与 Closed-Book 零幻觉拒答。

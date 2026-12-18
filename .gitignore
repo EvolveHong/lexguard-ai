@@ -20,6 +20,9 @@ target/
 node_modules/
 dist/
 
-# Runtime scripts
+# Runtime scripts & Python cache
 .lexguard-pids.json
 logs/
+__pycache__/
+*.pyc
+*.pyo

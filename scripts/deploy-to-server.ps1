@@ -14,9 +14,9 @@
     .\scripts\deploy-to-server.ps1 -ConfigOnly              # 仅热推送 docs/nacos/*.yaml（~2秒，零重启）
 #>
 param(
-    [string]$ServerHost = "<your-server-ip>",
+    [string]$ServerHost = "",
     [string]$ServerUser = "root",
-    [string]$Domain = "www.example.com",
+    [string]$Domain = "",
     [switch]$FrontendOnly,
     [switch]$BackendOnly,
     [switch]$ConfigOnly,
@@ -29,10 +29,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
-$mvnSettings = "D:\Dev\Maven\apache-maven-3.9.16\conf\settings.xml"
+$mvnSettings = if ($env:MAVEN_SETTINGS -and (Test-Path $env:MAVEN_SETTINGS)) { $env:MAVEN_SETTINGS } else { "" }
 $webDir = Join-Path $root "lexguard-web"
 $syncToolSrc = Join-Path $PSScriptRoot "data_sync_tool.py"
-$target = "$ServerUser@$ServerHost"
 $sshOpts = @("-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10")
 
 # ----------------------------------------------------------------------------
@@ -157,6 +156,19 @@ function Export-LocalMySql {
     throw "未找到本机 mysqldump.exe，且本地容器 lexguard-mysql 未运行，无法导出 MySQL 数据。"
 }
 
+$bootEnv = Read-DotEnvFile (Join-Path $root ".env")
+if ([string]::IsNullOrWhiteSpace($ServerHost)) {
+    $ServerHost = Get-EnvOrDefault $bootEnv "DEPLOY_SERVER_HOST" ""
+}
+if ([string]::IsNullOrWhiteSpace($Domain)) {
+    $Domain = Get-EnvOrDefault $bootEnv "DEPLOY_DOMAIN" ""
+}
+if ([string]::IsNullOrWhiteSpace($ServerHost)) {
+    Write-Error "未指定目标服务器！请传入 -ServerHost <服务器IP> 或在本地 .env 配置 DEPLOY_SERVER_HOST。"
+    exit 1
+}
+$target = "$ServerUser@$ServerHost"
+
 # ----------------------------------------------------------------------------
 # 判定本次发版与同步范围
 # ----------------------------------------------------------------------------
@@ -200,11 +212,13 @@ if (-not $SkipBuild) {
     if ($doBackend) {
         Write-Host "[2/5] 本地编译打包后端模块: $($selectedModules -join ', ')..." -ForegroundColor Cyan
         Push-Location $root
+        $mvnArgs = @()
+        if (-not [string]::IsNullOrWhiteSpace($mvnSettings)) { $mvnArgs += @("-s", $mvnSettings) }
         if ($selectedModules.Count -eq 4) {
-            & mvn -s $mvnSettings -B package "-DskipTests" -q
+            & mvn @mvnArgs -B package "-DskipTests" -q
         } else {
             $plList = @("lexguard-common") + ($selectedModules | ForEach-Object { "lexguard-$_-server" })
-            & mvn -s $mvnSettings -B package "-DskipTests" -pl ($plList -join ",") -am -q
+            & mvn @mvnArgs -B package "-DskipTests" -pl ($plList -join ",") -am -q
         }
         $mvnExit = $LASTEXITCODE
         Pop-Location
