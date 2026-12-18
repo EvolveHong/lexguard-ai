@@ -11,7 +11,7 @@ import java.time.LocalDateTime;
  * 警务笔录错别字与语境规范用语词典实体，对应业务中台独占的 MySQL 表 {@code lg_typo_dict}。
  *
  * <p>核心职责：维护笔录文本质检所需的错别字/不规范表述替换规则；每次增删改写库后，
- * 由 {@code TypoDictService} 同步刷新 Redis 版本号并发布订阅事件，触发 8081 节点集群的 AC 自动机毫秒级热重载。
+ * 由 {@code TypoDictService} 同步刷新 Redis 版本号并发布订阅事件，触发 ai-server 节点集群的 AC 自动机毫秒级热重载。
  */
 @Data
 @TableName("lg_typo_dict")
@@ -35,7 +35,7 @@ public class TypoDictEntity {
     private String conditionExpr;
     /** 规则说明与法制依据描述，供民警质检提示卡片展示 */
     private String ruleDesc;
-    /** 规则启用状态：{@code 1}=启用（同步下发给 8081 AC 自动机），{@code 0}=停用 */
+    /** 规则启用状态：{@code 1}=启用（同步下发给 ai-server AC 自动机），{@code 0}=停用 */
     private Integer enabledFlg;
     /** 规则最后更新时间 */
     private LocalDateTime updateTime;

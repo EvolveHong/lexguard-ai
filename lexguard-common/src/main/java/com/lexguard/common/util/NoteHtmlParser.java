@@ -13,7 +13,7 @@ import java.util.List;
 /**
  * 笔录富文本 HTML 段落唯一权威归一化解析器（Single Source of Truth）。
  * <p>
- * 架构定位：置于 {@code lexguard-common} 供 8081（ai-server 审讯质检与偏移重定位）及 8083（biz-server ES 投影）
+ * 架构定位：置于 {@code lexguard-common} 供 {@code ai-server}（审讯质检与偏移重定位）及 {@code biz-server}（ES 投影）
  * 共享同一清洗算法，确保全链路产出的 {@link NoteQaVo#getPlainText()} 逐字符一致，杜绝前端问题高亮偏移错位。
  * <p>
  * 归一化规则：

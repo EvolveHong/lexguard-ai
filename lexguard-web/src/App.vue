@@ -7,8 +7,8 @@
  * - 模块导航与状态保活：调度 5 大核心业务视图并通过 `<KeepAlive>` 保留切换 Tab 时的分析/问答上下文。
  *
  * 对接微服务：
- * - lexguard-biz-server (:8083)：`POST /api/auth/mock-login` 模拟切换民警身份并签发 JWT；
- * - lexguard-ai-server  (:8081)：`GET /api/system/status` 拉取 GPU 配额余量、Prompt 模板集及当前鉴权用户信息。
+ * - lexguard-biz-server（业务中台）：`POST /api/auth/mock-login` 模拟切换民警身份并签发 JWT；
+ * - lexguard-ai-server（AI 编排服务）：`GET /api/system/status` 拉取 GPU 配额余量、Prompt 模板集及当前鉴权用户信息。
  */
 import { ref, reactive, computed, onMounted } from 'vue';
 import { apiJson, jwtToken } from './api/client';
@@ -23,8 +23,38 @@ import DictEvalView from './views/DictEvalView.vue';
 const activeTab = ref('analyze');
 /** 当前选中的模拟民警警号（默认城东派出所主办民警 P10086） */
 const selectedRole = ref('P10086');
-/** AI 服务(:8081)实时系统状态：Redisson GPU 信号量配额、Nacos Prompt 版本表、当前解析出的用户信息 */
+/** 首次民警身份初始化完成标记：确保子视图挂载前 jwtToken 已就绪，避免首屏触发 401 ABAC 竞态 */
+const authReady = ref(false);
+/** 身份初始化失败提示（业务中台未启动时透出友好提示） */
+const authError = ref('');
+/** AI 编排服务实时系统状态：Redisson GPU 信号量配额、Nacos Prompt 版本表、当前解析出的用户信息 */
 const sysStatus = reactive({ quotas: null, promptVersions: {}, currentUser: null });
+
+/** 重置演示数据执行中标记 */
+const resetting = ref(false);
+
+/**
+ * 一键恢复笔录与分析数据到初始种子状态（业务中台依次重置 MySQL 笔录正文/打印审计/回流样本、ES 分析结果、Redis 忽略集、Neo4j 图谱）。
+ * 法律知识库与红线词表不受影响。成功后刷新页面以清空全部前端缓存状态。
+ */
+async function resetDemoData() {
+  if (!window.confirm('确定要恢复到初始数据吗？\n\n将不可恢复地清空：笔录修改、质检/矛盾分析结果、事实卡、忽略记录、打印审计、误报回流样本、案件图谱。\n法律知识库和红线词表保留不动。')) return;
+  resetting.value = true;
+  try {
+    const res = await apiJson('/api/admin/reset-demo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: 'RESET' })
+    });
+    const lines = Object.entries(res.steps || {}).map(([k, v]) => `${v.ok ? '✅' : '❌'} ${k}：${v.detail}`);
+    window.alert((res.allOk ? '重置完成：\n' : '部分步骤失败：\n') + lines.join('\n'));
+    window.location.reload();
+  } catch (err) {
+    window.alert('重置失败：' + err.message);
+  } finally {
+    resetting.value = false;
+  }
+}
 
 /** 内置 3 类 ABAC 联调角色展示文案（覆盖本所主办、跨所越权、市局全市放行三种权限模型） */
 const roleLabels = {
@@ -38,7 +68,7 @@ const currentRoleLabel = computed(() => roleLabels[selectedRole.value] || select
 const promptCount = computed(() => Object.keys(sysStatus.promptVersions || {}).length);
 
 /**
- * 从 AI 服务(:8081)刷新系统运行遥测状态（GPU 配额余量 + Nacos Prompt 版本）。
+ * 从 AI 编排服务刷新系统运行遥测状态（GPU 配额余量 + Nacos Prompt 版本）。
  * 除顶部“刷新状态”按钮外，审讯分析或流式问答结束后也会通过 `@refresh-status` 触发此方法同步配额归还状态。
  */
 async function refreshSystemStatus() {
@@ -48,17 +78,18 @@ async function refreshSystemStatus() {
     sysStatus.promptVersions = data.promptVersions || {};
     sysStatus.currentUser = data.currentUser;
   } catch (err) {
-    console.warn('刷新 AI 服务(8081)状态失败:', err.message);
+    console.warn('刷新 AI 编排服务状态失败:', err.message);
   }
 }
 
 /**
  * 切换模拟民警身份并刷新全局 JWT：
- * 1. 向 biz-server(:8083) 申请新角色的模拟登录令牌；
+ * 1. 向 biz-server（业务中台）申请新角色的模拟登录令牌；
  * 2. 写入全局响应式 `jwtToken`，后续所有微服务请求立即自动切换身份；
- * 3. 调用 8081 刷新系统状态，验证新令牌跨服务解析生效。
+ * 3. 调用 AI 编排服务刷新系统状态，验证新令牌跨服务解析生效。
  */
 async function switchRole() {
+  authError.value = '';
   try {
     const data = await apiJson('/api/auth/mock-login', {
       method: 'POST',
@@ -68,7 +99,10 @@ async function switchRole() {
     jwtToken.value = data.token;
     await refreshSystemStatus();
   } catch (err) {
-    console.warn('民警模拟登录(8083)失败，请确认 biz-server 已启动:', err.message);
+    authError.value = '民警模拟登录失败，请确认 biz-server（业务中台）已启动：' + err.message;
+    console.warn(authError.value);
+  } finally {
+    authReady.value = true;
   }
 }
 
@@ -86,7 +120,7 @@ onMounted(() => {
         <span class="brand-badge">LEXGUARD AI</span>
         <div>
           <div class="brand-title">智慧笔录法制辅助工作台（Vue 3 + Vite 前后端分离）</div>
-          <div class="brand-sub">AI(:8081) · MCP(:8082) · BIZ(:8083) · RAG(:8084) · ES 8.17 + IK · Neo4j 5.26 · Redisson · Nacos</div>
+          <div class="brand-sub">AI 编排 · MCP 网关 · 业务中台 · 法律 RAG · ES 8.17 + IK · Neo4j 5.26 · Redisson · Nacos</div>
         </div>
       </div>
       <div class="topbar-controls">
@@ -102,6 +136,9 @@ onMounted(() => {
         </span>
         <span class="telemetry-pill">Nacos Prompt：{{ promptCount }} 套</span>
         <button class="btn btn-sm" @click="refreshSystemStatus">刷新状态</button>
+        <button class="btn btn-sm btn-danger" :disabled="resetting" @click="resetDemoData">
+          {{ resetting ? '重置中...' : '重置演示数据' }}
+        </button>
       </div>
     </header>
 
@@ -114,9 +151,14 @@ onMounted(() => {
       <button class="nav-tab" :class="{ active: activeTab === 'eval' }" @click="activeTab = 'eval'">5. 红线词表热更新 &amp; 离线 Eval</button>
     </nav>
 
-    <!-- 主内容区：使用 KeepAlive 保活各模块实例（切 Tab 时保留笔录分析结果、问答记录与检索状态） -->
+    <!-- 主内容区：待首次模拟登录拿回合法 JWT 后挂载子视图，并使用 KeepAlive 保活各模块实例 -->
     <main class="container">
-      <KeepAlive>
+      <div v-if="authError" class="status-banner danger" style="margin-bottom:12px;">
+        <span>{{ authError }}</span>
+        <button class="btn btn-sm" @click="switchRole">重试登录</button>
+      </div>
+      <div v-if="!authReady" class="card muted">正在初始化民警 ABAC 身份令牌...</div>
+      <KeepAlive v-else>
         <AnalyzeView v-if="activeTab === 'analyze'" @refresh-status="refreshSystemStatus" />
         <SmartQaView v-else-if="activeTab === 'qa'" :role-label="currentRoleLabel" @refresh-status="refreshSystemStatus" />
         <LawKbView v-else-if="activeTab === 'law'" />

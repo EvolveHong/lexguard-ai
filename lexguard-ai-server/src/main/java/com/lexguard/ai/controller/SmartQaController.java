@@ -33,9 +33,10 @@ public class SmartQaController {
     }
 
     /**
-     * {@code POST /api/qa/stream} — 发起一轮流式智能办案问答。
+     * 流式智能问答入口（不经消息流，直连 SSE）：{@code POST /api/qa/stream} — 发起一轮流式智能办案问答。
      * <p>
-     * 触发时机：民警在问答输入框提交提问时调用（前端通过 {@code fetch} 读取 SSE 流，以支持携带 {@code Authorization} JWT 头）。
+     * 触发时机：民警在问答输入框提交提问时调用（前端通过 {@code fetch} 读取 SSE 流，以支持携带 {@code Authorization} JWT 头）；
+     * 下游直接进入 {@link SmartQaService#streamAnswer} 启动单循环多跳 Agent 状态机并按需通过 MCP 网关调用 5 个只读工具。
      * <p>
      * 返回值：{@code text/event-stream} 实时事件流，按序推送
      * {@code turn_start / block_start / block_delta / block_stop / tool_use_start / tool_use_result / turn_done}。

@@ -18,9 +18,9 @@ import java.util.List;
 
 /**
  * 法规 RAG 内部微服务 RPC 接口：
- * - /search：供 8081 Workflow (L1-W3 / L2-B) 与 8082 纯薄 MCP 网关 (searchActiveLaws) 调用；
- * - /verify：供 8081 服务端防幻觉反查校验 law_id；
- * - /embed：全平台唯一向量化入口，供 8081 L2 矛盾语义去重与离线 Eval 语义打分调用。
+ * - /search：供 {@code ai-server} Workflow (L1-W3 / L2-B) 与纯薄 MCP 网关（{@code mcp-server} {@code searchActiveLaws}）调用；
+ * - /verify：供 AI 编排服务防幻觉反查校验 {@code law_id}；
+ * - /embed：全平台唯一向量化入口，供 {@code ai-server} L2 矛盾语义去重与离线 Eval 语义打分调用。
  */
 @RestController
 @RequestMapping("/internal/rag")

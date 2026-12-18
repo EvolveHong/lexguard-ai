@@ -6,7 +6,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
- * LexGuard AI 法律垂直 RAG 微服务（独立端口 8084）启动类。
+ * LexGuard AI 法律检索服务（{@code lexguard-rag-server}）启动类。
  * <p>职责范围：
  * <ul>
  *   <li>法律文档多格式全异步解析、AI 智能文档类型路由与父子切片管理；</li>

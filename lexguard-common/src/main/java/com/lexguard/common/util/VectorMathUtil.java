@@ -5,7 +5,7 @@ import java.util.List;
 /**
  * 轻量级稠密向量余弦相似度计算工具（位于 {@code lexguard-common}，零 AI SDK 与第三方矩阵库依赖）。
  * <p>
- * 供 8081（语义去重/审讯要素向量比对）与 8084（法条向量召回辅助打分）等微服务直接复用。
+ * 供 {@code ai-server}（语义去重/审讯要素向量比对）与 {@code rag-server}（法条向量召回辅助打分）等微服务直接复用。
  */
 public final class VectorMathUtil {
 

@@ -15,7 +15,7 @@ import java.util.List;
  * <p>
  * 架构定位与跨服务一致性：
  * <ul>
- *   <li>8081（ai-server 登录鉴权签发）、8082（mcp-server 工具入口验签）与 8083（biz-server 数据权限收口验签）
+ *   <li>{@code ai-server}（AI 编排服务登录鉴权签发）、{@code mcp-server}（MCP 网关工具入口验签）与 {@code biz-server}（业务中台数据权限收口验签）
  *       共享同一 HMAC 密钥与本解析逻辑，确保跨微服务透传的民警身份不可伪造；</li>
  *   <li>仅负责令牌的密码学签发、验签与主体还原，具体的角色判定与 ABAC 权限校验收敛在 {@link PolicePrincipal} 中执行。</li>
  * </ul>

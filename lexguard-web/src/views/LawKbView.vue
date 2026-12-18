@@ -9,10 +9,10 @@
  * - 父子切片与向量浏览器：树状检视父条文、MD5 增量指纹及关联子块的 1024 维向量前 6 维预览。
  *
  * 对接微服务：
- * - lexguard-rag-server (:8084)：`/api/law/list`、`/api/law/stats`、`/api/law/upload`、`/api/law/publish/{docId}`、
+ * - lexguard-rag-server（法律检索服务）：`/api/law/list`、`/api/law/stats`、`/api/law/upload`、`/api/law/publish/{docId}`、
  *   `/api/law/{docId}/chunks`、`/api/law/{docId}/parents`、`/api/law/{docId}`、`/api/law/search`。
  */
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue';
+import { ref, reactive, computed, onMounted, onActivated, onDeactivated, onUnmounted } from 'vue';
 import { apiJson } from '../api/client';
 
 // ==================== 法规版本列表、统计与切片浏览状态 ====================
@@ -36,7 +36,7 @@ const pendingInspectDocId = ref(null);
 /** 异步解析状态 2 秒周期轮询定时器句柄 */
 let parsingPollTimer = null;
 
-/** 法规文档上传元信息表单（docType 默认 AUTO，由 8084 后端大模型自动判别法典/司法解释/指引/案例） */
+/** 法规文档上传元信息表单（docType 默认 AUTO，由法律检索服务后端大模型自动判别法典/司法解释/指引/案例） */
 const lawForm = reactive({
   lawCode: 'LAW_ZAGL_CF',
   lawName: '中华人民共和国治安管理处罚法',
@@ -61,6 +61,7 @@ const lawSearch = reactive({
   rewrite: true,
   topK: 5,
   loading: false,
+  error: '',
   trace: null
 });
 
@@ -166,13 +167,18 @@ async function loadLawDocs() {
       }
     }
   } catch (err) {
-    console.warn('加载法律知识库(8084)失败:', err.message);
+    console.warn('加载法律知识库（法律检索服务）失败:', err.message);
   }
 }
 
 /** 加载指定法规版本的完整父子切片树及 ES 1024 维向量预览 */
 async function inspectLawChunks(docId) {
-  chunkInspect.value = await apiJson(`/api/law/${docId}/chunks`);
+  try {
+    chunkInspect.value = await apiJson(`/api/law/${docId}/chunks`);
+  } catch (err) {
+    lawUploadMsgType.value = 'danger';
+    lawUploadMsg.value = '加载法规切片失败：' + err.message;
+  }
 }
 
 /**
@@ -253,7 +259,7 @@ async function deleteDraftParent(parentId) {
 }
 
 /**
- * 上传法律文档原件至 RAG 微服务(:8084) 执行 4 步解析与父子切片：
+ * 上传法律文档原件至独立 RAG 微服务执行 4 步解析与父子切片：
  * - 若后端返回 `status === 'PARSING'`（异步隔离线程池受理），记录 `pendingInspectDocId` 并启动 2 秒轮询；
  * - 若后端同步直落 `DRAFT`，立即刷新列表并打开父子切片浏览器预览。
  */
@@ -345,18 +351,24 @@ async function deleteLawDoc(doc) {
   }
 }
 
-/** 调用 RAG 服务(:8084) 执行可观测混合检索与精排，并展示全链路召回 Trace */
+/** 调用法律检索服务执行可观测混合检索与精排，并展示全链路召回 Trace */
 async function runLawSearch() {
   if (!lawSearch.query.trim()) return;
   lawSearch.loading = true;
+  lawSearch.error = '';
   try {
     lawSearch.trace = await apiJson(`/api/law/search?query=${encodeURIComponent(lawSearch.query)}&topK=${lawSearch.topK}&rewrite=${lawSearch.rewrite}`);
+  } catch (err) {
+    lawSearch.error = '混合检索失败：' + err.message;
   } finally {
     lawSearch.loading = false;
   }
 }
 
 onMounted(loadLawDocs);
+// 配合 KeepAlive：切回本 Tab 时刷新法规状态，离开本 Tab 时暂停解析轮询避免后台空转
+onActivated(loadLawDocs);
+onDeactivated(stopParsingPoll);
 // 组件销毁时确保清理异步解析轮询定时器
 onUnmounted(stopParsingPoll);
 </script>
@@ -395,7 +407,7 @@ onUnmounted(stopParsingPoll);
       <!-- 左上：法律文档上传、异步解析状态跟踪与 Diff 零空窗版本管理 -->
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">法律文档 4 步切片 &amp; 零空窗版本发布（8084 独立 RAG 微服务）</h3>
+          <h3 class="card-title">法律文档 4 步切片 &amp; 零空窗版本发布（独立 RAG 微服务）</h3>
           <button class="btn btn-sm" @click="loadLawDocs">刷新全部统计与版本</button>
         </div>
 
@@ -427,8 +439,8 @@ onUnmounted(stopParsingPoll);
               v-for="d in lawDocs"
               :key="d.id"
               :class="{ 'row-selected': chunkInspect && chunkInspect.doc.id === d.id }"
-              style="cursor:pointer;"
-              @click="inspectLawChunks(d.id)"
+              :style="{ cursor: (d.status !== 'PARSING' && d.status !== 'PARSE_FAILED') ? 'pointer' : 'default' }"
+              @click="(d.status !== 'PARSING' && d.status !== 'PARSE_FAILED') && inspectLawChunks(d.id)"
             >
               <td>{{ d.id }}</td>
               <td>
@@ -478,6 +490,7 @@ onUnmounted(stopParsingPoll);
           <label class="muted"><input type="checkbox" v-model="lawSearch.rewrite" /> Query Rewrite</label>
           <button class="btn btn-primary" :disabled="lawSearch.loading" @click="runLawSearch">执行检索</button>
         </div>
+        <div v-if="lawSearch.error" class="status-banner danger"><span>{{ lawSearch.error }}</span></div>
         <div v-if="lawSearch.trace">
           <div class="status-banner info">
             <div>

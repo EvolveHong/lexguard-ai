@@ -31,7 +31,7 @@ import java.util.stream.Collectors;
  * <ul>
  *   <li><b>W1 文本规范与语境错词审查（{@link #runW1TextNorm}）</b>：轻模型低延迟审查，仅注入 L0 AC 引擎粗筛命中的少量语境规则，并经三级重定位校准坐标；</li>
  *   <li><b>W2 六要素核查 + 事实卡提取（{@link #runW2ElementsAndFact}）</b>：单次推理模型调用同时产出六要素覆盖矩阵与结构化 {@code FactCard}（facts/entities/relations），作为后续图谱构建与 L2 深度推理的基座；</li>
- *   <li><b>W3 涉法表述合规核查（{@link #runW3LawCheck}）</b>：先由 {@link #LAW_TRIGGER_PATTERN} 正则粗筛零开销按需触发，再经 8084 检索现行有效 Top-5 法条并<b>反查校验 {@code law_id} 防大模型编造法条</b>。</li>
+ *   <li><b>W3 涉法表述合规核查（{@link #runW3LawCheck}）</b>：先由 {@link #LAW_TRIGGER_PATTERN} 正则粗筛零开销按需触发，再经 {@code rag-server} 检索现行有效 Top-5 法条并<b>反查校验 {@code law_id} 防大模型编造法条</b>。</li>
  * </ul>
  */
 @Slf4j
@@ -70,7 +70,8 @@ public class L1QualityCheckService {
 
     /**
      * 将 L0 AC 自动机 {@code STRICT} 轨道命中的确定性红线硬错字直接封装为 {@link AnalysisModels.QcItem}
-     *（{@code checkType=0}、{@code locateFlg=1}、{@code locateLevel=L0_AC_EXACT}，无需二次重定位）。
+     *（{@code checkType=0}、{@code locateFlg=1}、{@code locateLevel=L0_AC_EXACT}）；
+     * 指纹与 resultId 统一由 {@code AnalysisResultStore.filterAndEnrichL0Items} 按“第几次出现”口径赋值。
      */
     public AnalysisModels.QcItem toStrictQcItem(AcTypoEngine.StrictHit hit) {
         return AnalysisModels.QcItem.builder()
@@ -256,11 +257,11 @@ public class L1QualityCheckService {
     /**
      * 执行 L1-W3 涉法表述合规核查（条件触发：需先过 {@link #hasLawMention} 正则，推理模型，60s 超时）。
      *
-     * <p>核心防幻觉机制（8084 反查 {@code law_id} 防编造）：
+     * <p>核心防幻觉机制（{@code rag-server} 反查 {@code law_id} 防编造）：
      * <ol>
-     *   <li>提取案由与最多前 3 行命中涉法正则的问答文本拼接检索词，调 8084 rag-server 拉取 Top-5 现行有效法条；</li>
+     *   <li>提取案由与最多前 3 行命中涉法正则的问答文本拼接检索词，调用 {@code rag-server} 拉取 Top-5 现行有效法条；</li>
      *   <li>将权威法条注入 {@code W3_LAW_CHECK} 让模型闭卷核对笔录中的涉法引用是否错误或适用失效条款；</li>
-     *   <li>模型返回的每条 {@code legalSource} 必须调用 {@code ragClient.verifyCitation} 向 8084 反向核验，
+     *   <li>模型返回的每条 {@code legalSource} 必须调用 {@code ragClient.verifyCitation} 向 {@code rag-server} 反向核验，
      *       仅核验通过时才透出 {@code legalSource / verifiedLawId / verifiedLawName / verifiedArticleNo}，
      *       未通过则强制置空剥离，杜绝编造法条编号或张冠李戴。</li>
      * </ol>
@@ -294,7 +295,7 @@ public class L1QualityCheckService {
                 String wrong = n.path("wrongText").asText("");
                 String quote = n.path("quote").asText(wrong);
                 String legalSource = n.path("legalSource").asText("");
-                // 8084 反查校验法条真伪与 law_id（parentId），未通过校验一律剥离法条溯源字段防编造
+                // 通过 rag-server 反查校验法条真伪与 law_id（parentId），未通过校验一律剥离法条溯源字段防编造
                 RagContractDtos.LawCitationVerifyDto verified = ragClient.verifyCitation(legalSource, trace.getResults());
                 EvidenceLocateService.LocateResult loc = locateService.locate(n.path("qaId").asText(""), quote, lines);
 

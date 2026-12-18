@@ -5,7 +5,7 @@ import java.util.Map;
 /**
  * 统一 Prompt 模板渲染与版本追踪接口（依赖倒置抽象）。
  * <p>
- * 架构定位：位于 {@code lexguard-common}，供 8081（ai-server）与 8084（rag-server）的业务层面向接口编程，
+ * 架构定位：位于 {@code lexguard-common}，供 {@code ai-server} 与 {@code rag-server} 的业务层面向接口编程，
  * 默认实现为 {@link NacosPromptManager}；解耦业务代码与具体配置中心（Nacos / 本地兜底 YAML / 单测 Mock）。
  */
 public interface PromptTemplateProvider {

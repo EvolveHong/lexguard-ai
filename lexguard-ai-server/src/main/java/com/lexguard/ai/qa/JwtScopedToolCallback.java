@@ -18,7 +18,7 @@ import org.springframework.lang.NonNull;
  *         工作线程天然无法继承 Servlet 线程的 ThreadLocal；</li>
  *     <li>本类在 {@link #call(String, ToolContext)} 执行前，从 {@link ToolContext} 提取随 Turn 捕获的原始 JWT 与
  *         {@link PolicePrincipal} 临时写入当前工作线程的 {@link PoliceContextHolder}，随后底层
- *         {@code McpSyncHttpClientRequestCustomizer} 即可读取并注入 {@code Authorization: Bearer <jwt>} 发往 {@code mcp-server (8082)}；</li>
+ *         {@code McpSyncHttpClientRequestCustomizer} 即可读取并注入 {@code Authorization: Bearer <jwt>} 发往 {@code mcp-server}；</li>
  *     <li>执行结束（无论正常返回或异常）均在 {@code finally} 块无条件调用 {@link PoliceContextHolder#clear()}，
  *         彻底杜绝工作线程池复用导致不同民警间的权限串号或越权泄漏。</li>
  * </ul>

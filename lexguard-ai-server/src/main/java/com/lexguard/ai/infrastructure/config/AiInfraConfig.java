@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
  * <ol>
  *     <li>中间件客户端：低内存配额的 Redisson（分布式配额锁 + 集群停止广播）与 Elasticsearch 客户端；</li>
  *     <li>安全鉴权：统一 JWT 编解码器与 MCP HTTP 跨线程 JWT 自动透传定制器；</li>
- *     <li>平面一下游客户端：面向 {@code biz-server (8083)} 与 {@code rag-server (8084)} 的隔离超时 {@code RestClient}；</li>
+ *     <li>平面一下游客户端：面向 {@code biz-server} 与 {@code rag-server} 的隔离超时 {@code RestClient}；</li>
  *     <li>并发线程隔离池：{@code pipelineExecutor}、{@code dagWorkerExecutor} 与 {@code sseScheduler} 物理隔离，杜绝阻塞死锁；</li>
  *     <li>网关级 CORS 过滤器：最高优先级放行前端跨域及 {@code OPTIONS} 预检请求。</li>
  * </ol>
@@ -95,7 +95,7 @@ public class AiInfraConfig {
     }
 
     /**
-     * 平面一调用 {@code biz-server (8083)} 内部接口的专用 HTTP 客户端（建连 3s / 读取 15s）。
+     * 平面一调用 {@code biz-server} 内部接口的专用 HTTP 客户端（建连 3s / 读取 15s）。
      */
     @Bean(name = "bizRestClient")
     public org.springframework.web.client.RestClient bizRestClient() {
@@ -109,7 +109,7 @@ public class AiInfraConfig {
     }
 
     /**
-     * 平面一调用 {@code rag-server (8084)} 内部接口的专用 HTTP 客户端（建连 3s / 读取 25s，
+     * 平面一调用 {@code rag-server} 内部接口的专用 HTTP 客户端（建连 3s / 读取 25s，
      * 读取超时放宽以覆盖 Query 改写、向量化与 Rerank 重排耗时）。
      */
     @Bean(name = "ragRestClient")
@@ -126,12 +126,12 @@ public class AiInfraConfig {
     /**
      * 【平面二 MCP 跨线程 JWT 透传关键桥接器】
      * <p>
-     * Spring AI MCP Client 向 {@code mcp-server (8082)} 发起每次工具调用 HTTP 请求前都会回调本定制器：
+     * Spring AI MCP Client 向 {@code mcp-server} 发起每次工具调用 HTTP 请求前都会回调本定制器：
      * <ol>
      *     <li>优先读取当前工作线程（{@code dagWorkerExecutor}）的 {@link PoliceContextHolder#getRawJwt()}
      *         ——该值由 {@code JwtScopedToolCallback} 在执行工具前临时写入并在 {@code finally} 中清除；</li>
      *     <li>若 ThreadLocal 为空，则降级回退读取 MCP 请求上下文中的 {@code jwt} 属性；</li>
-     *     <li>最终统一组装 {@code Authorization: Bearer <jwt>} 请求头，保证下游 8082/8083 始终能以发起提问的民警身份执行 ABAC 鉴权。</li>
+     *     <li>最终统一组装 {@code Authorization: Bearer <jwt>} 请求头，保证下游 {@code mcp-server}/{@code biz-server} 始终能以发起提问的民警身份执行 ABAC 鉴权。</li>
      * </ol>
      */
     @Bean

@@ -10,7 +10,7 @@ import lombok.NoArgsConstructor;
 import java.util.List;
 
 /**
- * {@code lexguard-biz-server} (8083) 与上游服务（8081 AI 工作流服务 / 8082 MCP 协议网关）之间的纯跨服务 HTTP 契约 DTO 集合。
+ * {@code lexguard-biz-server}（业务中台）与上游服务（AI 编排服务 / MCP 网关）之间的纯跨服务 HTTP 契约 DTO 集合。
  * <p>
  * 设计不变式：本类所有内部 DTO 均为纯传输对象，不绑定任何数据库/ES/Neo4j 存储注解，
  * 以隔离业务数据中台的持久化模型与跨服务调用协议。
@@ -47,7 +47,7 @@ public final class BizContractDtos {
     }
 
     /**
-     * 错别字与执法规范用语规则字典条目（供 8081 规则引擎高速扫描笔录文本）。
+     * 错别字与执法规范用语规则字典条目（供 {@code ai-server} 规则引擎高速扫描笔录文本）。
      */
     @Data
     @Builder
@@ -71,7 +71,7 @@ public final class BizContractDtos {
     }
 
     /**
-     * 8083 按 {@code inquestId} 权威回填返回的审讯全量上下文响应。
+     * 业务中台按 {@code inquestId} 权威回填返回的审讯全量上下文响应。
      */
     @Data
     @Builder
@@ -87,21 +87,54 @@ public final class BizContractDtos {
     }
 
     /**
-     * 8081 将归一化后的笔录问答行回推给 8083 写入 ES（{@code lg_note_qa}）的投影请求。
+     * 前端向业务中台权威保存审讯笔录的请求体（归属基础业务写操作，带 ABAC 权限校验）。
      */
     @Data
     @Builder
     @NoArgsConstructor
     @AllArgsConstructor
-    public static class NoteProjectRequest {
-        /** 权威审讯上下文（提供案件、单位路径及办案人等 ABAC 索引字段） */
-        private InquestContext context;
-        /** 经 NoteHtmlParser 清洗后的笔录问答行列表 */
-        private List<NoteQaVo> lines;
+    public static class InquestSaveRequest {
+        /** 笔录原始富文本 HTML 段落列表（全量覆盖持久化至 MySQL lg_inquest_info.raw_html_json） */
+        private List<String> noteSegments;
+        /** 保存触发意图：0=静默落盘（仅写MySQL+ES，不触发AI重算，如采纳错字替换），1=自动保存（增量门控分析），2=手动保存全量分析，3=结束审讯并保存（置 end_time 并触发量裁/报告） */
+        @Builder.Default
+        private int triggerType = 1;
+        /** 可选显式 SSE 订阅会话 ID（为空时 ai-server 自动推送至常驻笔录频道） */
+        private String clientId;
     }
 
     /**
-     * 笔录问答行投影入 ES 后的字数统计响应（供 8081 判断字数增量是否达到 AI 重检阈值）。
+     * 业务中台保存审讯笔录落库（MySQL + 本地 ES 投影 + 投递异步分析事件）后的回执响应。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class InquestSaveResponse {
+        /** 审讯场次主键 ID */
+        private String inquestId;
+        /** 笔录文书唯一编号 */
+        private String documentId;
+        /** 所属案件 ID */
+        private String caseId;
+        /** MySQL 权威持久化是否成功 */
+        private boolean saved;
+        /** 异步分析领域事件是否成功投递至事件流（即使为 false 也不影响笔录已安全落库） */
+        private boolean eventPublished;
+        /** 本次投递的领域事件编号 */
+        private String eventId;
+        /** 本次保存清洗后的笔录总字符数 */
+        private int totalChars;
+        /** 相比上次投影的字符净变化量 */
+        private int deltaChars;
+        /** 服务端最新落盘时间（ISO 字符串） */
+        private String updateTime;
+        /** 后端权威清洗后的问答行列表（供前端立即刷新高亮原文视图） */
+        private List<NoteQaVo> parsedLines;
+    }
+
+    /**
+     * 笔录问答行投影入 ES 后的字数统计响应（供 biz-server 本地保存时计算字数增量）。
      */
     @Data
     @Builder
@@ -115,7 +148,7 @@ public final class BizContractDtos {
     }
 
     /**
-     * 案件知识图谱实体节点 DTO（由笔录抽取，送 8083 落库 Neo4j）。
+     * 案件知识图谱实体节点 DTO（由笔录抽取，送业务中台落库 Neo4j）。
      */
     @Data
     @Builder
@@ -128,7 +161,7 @@ public final class BizContractDtos {
         private String type;
         /** 实体在案情中的角色属性（如犯罪嫌疑人、同伙、证人、作案地点） */
         private String role;
-        /** 人员证件号或唯一标识（入图谱与对外展示前须由 8083 脱敏处理） */
+        /** 人员证件号或唯一标识（入图谱与对外展示前须由 biz-server 脱敏处理） */
         private String idNo;
     }
 
@@ -181,7 +214,7 @@ public final class BizContractDtos {
     }
 
     /**
-     * 8081 触发 8083 按案件粒度重建 Neo4j 关系图谱的请求体。
+     * {@code ai-server} 触发 {@code biz-server} 按案件粒度重建 Neo4j 关系图谱的请求体。
      */
     @Data
     @Builder
@@ -190,12 +223,12 @@ public final class BizContractDtos {
     public static class GraphRebuildRequest {
         /** 权威审讯上下文（提供 caseId 及单位/办案人 ABAC 元数据） */
         private InquestContext context;
-        /** 待合并重建的案件事实卡集合（8083 在分布式锁内做幂等图谱刷新） */
+        /** 待合并重建的案件事实卡集合（biz-server 在分布式锁内做幂等图谱刷新） */
         private List<GraphFactCardDto> factCards;
     }
 
     /**
-     * 笔录打印前质检阻断与民警强制放行审计留痕请求（写入 8083 执法监督审计表）。
+     * 笔录打印前质检阻断与民警强制放行审计留痕请求（写入业务中台执法监督审计表）。
      */
     @Data
     @Builder
@@ -217,7 +250,7 @@ public final class BizContractDtos {
     }
 
     /**
-     * 跨服务笔录全文检索请求体（由 8082 MCP 网关或 8081 发起，8083 统一执行 ABAC 过滤）。
+     * 跨服务笔录全文检索请求体（由 MCP 网关或 AI 编排服务发起，业务中台统一执行 ABAC 过滤）。
      */
     @Data
     @Builder
@@ -226,7 +259,7 @@ public final class BizContractDtos {
     public static class NoteSearchRequest {
         /** 检索关键词（人名、地点、金额或案情表述；配合 caseId 留空时可拉取该案全部笔录） */
         private String keyword;
-        /** 可选案件 ID（传入时 8083 校验当前民警对该案件的 ABAC 权限并限定范围） */
+        /** 可选案件 ID（传入时 biz-server 校验当前民警对该案件的 ABAC 权限并限定范围） */
         private String caseId;
     }
 }

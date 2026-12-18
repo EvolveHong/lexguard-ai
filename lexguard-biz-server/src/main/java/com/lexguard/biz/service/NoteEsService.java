@@ -44,8 +44,9 @@ import java.util.Set;
  * <p>上下游调用方：
  * <ul>
  *   <li><b>{@code BizEsIndexInitializer}</b>：应用启动就绪时触发空库补齐或映射热升级后的存量全量回刷；</li>
- *   <li><b>8081 Workflow 引擎</b>：经 {@code /internal/biz/notes/project} 投影最新笔录问答行并获取字数增量；</li>
- *   <li><b>8082 MCP 网关（透传民警 JWT）</b>：经 {@code /internal/biz/notes/search} 执行带 ABAC 强控的笔录正文检索。</li>
+ *   <li><b>业务中台笔录保存主流程（{@code InquestBizService}）</b>：MySQL 事务提交后本地调用 {@link #projectNoteAndComputeDelta}
+ *       完成 CQRS 投影并计算权威增量字数 {@code deltaChars}，彻底消除旧版由 ai-server 反向回推投影的职责倒挂；</li>
+ *   <li><b>MCP 网关（透传民警 JWT）</b>：经 {@code /internal/biz/notes/search} 执行带 ABAC 强控的笔录正文检索。</li>
  * </ul>
  *
  * <p>核心架构不变式：
@@ -70,7 +71,7 @@ public class NoteEsService {
 
     /**
      * 启动期 CQRS 幂等同步：扫描 MySQL 全量审讯主表，仅对在 ES {@code lg_note_qa} 中尚无有效投影（{@code valid_flg=1}）
-     * 的笔录执行补齐投影，确保冷库启动或从未跑过 8081 分析的存量笔录均可被立即检索。
+     * 的笔录执行补齐投影，确保冷库启动或从未跑过 ai-server 分析的存量笔录均可被立即检索。
      */
     public void ensureInitialProjectionIfEmpty() {
         try {
@@ -115,7 +116,7 @@ public class NoteEsService {
     }
 
     /**
-     * 执行笔录问答行的 CQRS 投影写入并计算增量变化字数（供 8081 Workflow 引擎判断是否触发增量 LLM 重分析）：
+     * 执行笔录问答行的 CQRS 投影写入并计算增量变化字数（供 AI 编排服务判断是否触发增量 LLM 重分析）：
      * <ol>
      *   <li>先统计该文书上一次有效投影的总字数 {@code prevTotalChars}，与本次总字数求绝对差值 {@code deltaChars}；</li>
      *   <li>通过 {@code updateByQuery} 将同一 {@code document_id} 下的旧问答行批量软删除（{@code valid_flg = 0}）；</li>
@@ -181,7 +182,7 @@ public class NoteEsService {
     }
 
     /**
-     * 供 8082 MCP 网关透传 JWT 调用的涉密笔录 ABAC 检索接口（双安全分支 + 双子字段精确召回）：
+     * 供 MCP 网关透传 JWT 调用的涉密笔录 ABAC 检索接口（双安全分支 + 双子字段精确召回）：
      * <ul>
      *   <li><b>分支 A（显式指定 {@code caseId} 点查）</b>：直查 MySQL {@code lg_case_info} 做实时权威 ABAC 校验，
      *       越权显式返回 {@code authorized=false}（与办案区状态查询权限语义对齐）；鉴权通过后执行 Read-Repair 自动补齐缺失 ES 投影；</li>

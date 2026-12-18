@@ -31,7 +31,7 @@ import java.util.Map;
  *   <li><b>双模一对一匹配打分</b>：
  *       <ul>
  *         <li>错别字维度（L0 红线 + W1 语境，{@code checkType ∈ {0, 1}}）：按 {@code wrongText->suggestText} 做字面包含/精确匹配；</li>
- *         <li>矛盾发现维度（L2-A）：采用语义匹配——先快判双向子串包含，未命中则调 8084 {@code embedBatch} 计算向量余弦相似度 &gt;= {@value #SEMANTIC_MATCH_THRESHOLD} 即判命中，避免因措辞差异误杀真阳性；</li>
+ *         <li>矛盾发现维度（L2-A）：采用语义匹配——先快判双向子串包含，未命中则调用 {@code rag-server} 的 {@code embedBatch} 计算向量余弦相似度 &gt;= {@value #SEMANTIC_MATCH_THRESHOLD} 即判命中，避免因措辞差异误杀真阳性；</li>
  *       </ul>
  *   </li>
  *   <li><b>发布质量门禁</b>：汇总全套样本的 {@code Precision / Recall / F1} 与结构化 JSON 稳定率 {@code jsonValidRate}，
@@ -173,7 +173,7 @@ public class OfflineEvalService {
      *
      * @param expected 人工标注的期望结果列表
      * @param actual   模型实际检出结果列表
-     * @param semantic 是否开启基于 8084 Embedding 的语义相似度兜底匹配
+     * @param semantic 是否开启基于 {@code rag-server} Embedding 的语义相似度兜底匹配
      * @return 长度为 3 的数组 {@code [tp, fp, fn]}
      */
     private int[] scoreMatches(List<String> expected, List<String> actual, boolean semantic) {
@@ -201,7 +201,7 @@ public class OfflineEvalService {
      * <ol>
      *   <li>优先低成本双向子串包含快判；</li>
      *   <li>非语义模式（错别字）再做忽略大小写精确比对；</li>
-     *   <li>语义模式（矛盾摘要）调 8084 {@code embedBatch} 编码并计算余弦相似度，达到 {@value #SEMANTIC_MATCH_THRESHOLD} 即判命中。</li>
+     *   <li>语义模式（矛盾摘要）调用 {@code rag-server} 的 {@code embedBatch} 编码并计算余弦相似度，达到 {@value #SEMANTIC_MATCH_THRESHOLD} 即判命中。</li>
      * </ol>
      */
     private boolean isMatch(String expected, String actual, boolean semantic) {

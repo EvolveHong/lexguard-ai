@@ -54,6 +54,11 @@ export default defineConfig({
         changeOrigin: true
       },
       // 其余通用办案业务接口
+      // 演示环境运维：一键重置笔录与分析数据
+      '/api/admin': {
+        target: 'http://127.0.0.1:8083',
+        changeOrigin: true
+      },
       '/api/biz': {
         target: 'http://127.0.0.1:8083',
         changeOrigin: true

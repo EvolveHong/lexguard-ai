@@ -26,6 +26,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * GPU 并发配额治理与文档级合并槽防抖服务（基于 Redisson 分布式信号量 + Lua 原子脚本）。
@@ -193,21 +194,22 @@ public class GpuQuotaDebounceService {
      * <p>若同一份笔录已有任务在跑，则新请求不阻塞等待、不重复占 GPU，而是 CAS 覆盖进合并槽并立即返回；
      * 待在跑任务结束时自动将最新合并草稿重新投递续跑。
      *
-     * @param docId         笔录文档 ID（文档级锁与合并槽的隔离键）
-     * @param manualTrigger 是否手动/结束审讯触发（决定是否占用 manual 池与限流文案）
-     * @param requestTs     请求时间戳（供合并槽 Lua 脚本做防乱序 CAS）
-     * @param payload       待分析请求载荷
-     * @param payloadType   载荷反序列化类型
-     * @param taskRunner    实际执行分析流水线的回调
-     * @param onBusyMessage 抢锁失败落入合并槽时的前台提示回调（续跑时为 {@code null}）
+     * @param docId          笔录文档 ID（文档级锁与合并槽的隔离键）
+     * @param manualResolver 从当前或续跑载荷中动态判定是否属于手动/结束审讯触发（避免自动保存后续跑手动触发时沿用旧池）
+     * @param requestTs      请求时间戳（供合并槽 Lua 脚本做防乱序 CAS）
+     * @param payload        待分析请求载荷
+     * @param payloadType    载荷反序列化类型
+     * @param taskRunner     实际执行分析流水线的回调
+     * @param onBusyMessage  抢锁失败落入合并槽时的前台提示回调（续跑时为 {@code null}）
      */
     public <T> void submitWithDebounce(String docId,
-                                       boolean manualTrigger,
+                                       Predicate<T> manualResolver,
                                        long requestTs,
                                        T payload,
                                        Class<T> payloadType,
                                        Consumer<T> taskRunner,
                                        Consumer<String> onBusyMessage) {
+        boolean manualTrigger = manualResolver != null && manualResolver.test(payload);
         // 1. 抢占文档级分布式互斥锁（Redisson RLock 自带 Watchdog 续期，保证同一笔录绝不并发双跑）
         RLock docLock = redissonClient.getLock(LexGuardConstants.REDIS_RUNNING_PREFIX + docId);
         if (!docLock.tryLock()) {
@@ -227,7 +229,7 @@ public class GpuQuotaDebounceService {
             if (lease == null) {
                 throw new BizException(429, manualTrigger
                         ? "当前审讯分析手动并发已达上限，请稍后重试"
-                        : "当前全区 GPU 审讯分析配额已满（15/15），系统已自动限流保护");
+                        : "当前全区 GPU 审讯分析配额已满，系统已自动限流保护");
             }
             // 3. 执行真正的 4 层 DAG 分析流水线
             taskRunner.accept(payload);
@@ -252,9 +254,15 @@ public class GpuQuotaDebounceService {
                 final T replayPayload = nextPending;
                 log.info("Auto-replaying latest merged pending payload for docId={}", docId);
                 try {
-                    pipelineExecutor.execute(() -> submitWithDebounce(
-                            docId, manualTrigger, System.currentTimeMillis(),
-                            replayPayload, payloadType, taskRunner, null));
+                    pipelineExecutor.execute(() -> {
+                        try {
+                            submitWithDebounce(
+                                    docId, manualResolver, System.currentTimeMillis(),
+                                    replayPayload, payloadType, taskRunner, null);
+                        } catch (Exception replayEx) {
+                            log.warn("Pending replay execution failed for docId={}: {}", docId, replayEx.getMessage());
+                        }
+                    });
                 } catch (Exception ex) {
                     log.warn("Failed to schedule pending replay for docId={}: {}", docId, ex.getMessage());
                 }

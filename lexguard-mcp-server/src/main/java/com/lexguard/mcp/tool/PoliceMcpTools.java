@@ -25,7 +25,7 @@ import java.util.Map;
  *       （{@link #searchCases}、{@link #searchCaseNotes}、{@link #queryPersonGraph}、{@link #queryPersonZoneStatus}）
  *       及 1 个现行法律法规检索工具（{@link #searchActiveLaws}）；</li>
  *   <li><b>身份防伪与 JWT 透传</b>：所有涉密工具均先经 {@link #requirePrincipal()} 强校验当前请求线程已通过 JWT 验签，
- *       再从 {@link PoliceContextHolder#getRawJwt()} 原样透传给 {@code biz-server} (8083) 执行统一 ABAC 过滤与脱敏，
+ *       再从 {@link PoliceContextHolder#getRawJwt()} 原样透传给 {@code biz-server}（业务中台）执行统一 ABAC 过滤与脱敏，
  *       绝不信任大模型入参中的任何身份声明；</li>
  *   <li><b>优雅降级与 Token 裁剪</b>：下游网络/超时异常在工具层捕获并转为结构化 {@code error} 返回给大模型说明，
  *       不直接中断 Agent 推理流；法条检索结果会裁剪掉调试排序字段以降低上下文 Token 消耗。</li>
@@ -36,7 +36,7 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class PoliceMcpTools {
 
-    /** 下游纯 HTTP 转发客户端（单向调用 8083 biz-server 与 8084 rag-server） */
+    /** 下游纯 HTTP 转发客户端（单向调用业务中台 biz-server 与法律检索服务 rag-server） */
     private final McpDownstreamClient downstreamClient;
 
     /**
@@ -51,7 +51,7 @@ public class PoliceMcpTools {
         log.info("[MCP-GW:searchCases] user={} org={} keyword={}",
                 principal.userId(), principal.orgId(), keyword);
         try {
-            // 2. 原样透传原始 JWT 至 8083，由业务中台按 ABAC 过滤返回当前民警可见的案件目录
+            // 2. 原样透传原始 JWT 至 biz-server，由业务中台按 ABAC 过滤返回当前民警可见的案件目录
             return downstreamClient.searchCases(PoliceContextHolder.getRawJwt(), keyword == null ? "" : keyword);
         } catch (Exception e) {
             // 3. 下游不可用时返回可读降级载荷，避免异常直接打断上游 LLM 多步工具调用链
@@ -73,7 +73,7 @@ public class PoliceMcpTools {
         log.info("[MCP-GW:searchCaseNotes] user={} org={} keyword={} caseId={}",
                 principal.userId(), principal.orgId(), keyword, caseId);
         try {
-            // 2. 透传 JWT 至 8083 执行 ES 笔录检索与案件级实时 ABAC 校验
+            // 2. 透传 JWT 至 biz-server 执行 ES 笔录检索与案件级实时 ABAC 校验
             return downstreamClient.searchCaseNotes(PoliceContextHolder.getRawJwt(), keyword == null ? "" : keyword, caseId);
         } catch (Exception e) {
             log.warn("[MCP-GW:searchCaseNotes] downstream error: {}", e.getMessage());
@@ -82,7 +82,7 @@ public class PoliceMcpTools {
     }
 
     /**
-     * 工具 3（涉密业务）：查询指定涉案人员在案件关系图谱中的关联实体及笔录原话出处（8083 侧执行 ABAC 过滤与证件号脱敏）。
+     * 工具 3（涉密业务）：查询指定涉案人员在案件关系图谱中的关联实体及笔录原话出处（{@code biz-server} 侧执行 ABAC 过滤与证件号脱敏）。
      */
     @Tool(name = "queryPersonGraph",
             description = "查询指定涉案人员在案件关系图谱中的关联实体（同伙、地点、物品等）与原话出处，严格按民警 ABAC 权限过滤且自动脱敏证件号。")
@@ -93,7 +93,7 @@ public class PoliceMcpTools {
         log.info("[MCP-GW:queryPersonGraph] user={} org={} personName={}",
                 principal.userId(), principal.orgId(), personName);
         try {
-            // 2. 透传 JWT 至 8083 查询 Neo4j 权限内子图并返回脱敏后的关系证据链
+            // 2. 透传 JWT 至 biz-server 查询 Neo4j 权限内子图并返回脱敏后的关系证据链
             return downstreamClient.queryPersonGraph(PoliceContextHolder.getRawJwt(), personName);
         } catch (Exception e) {
             log.warn("[MCP-GW:queryPersonGraph] downstream error: {}", e.getMessage());
@@ -113,7 +113,7 @@ public class PoliceMcpTools {
         log.info("[MCP-GW:queryPersonZoneStatus] user={} org={} caseId={}",
                 principal.userId(), principal.orgId(), caseId);
         try {
-            // 2. 透传 JWT 至 8083 校验案件权限并返回办案区入出区实时状态
+            // 2. 透传 JWT 至 biz-server 校验案件权限并返回办案区入出区实时状态
             return downstreamClient.queryPersonZoneStatus(PoliceContextHolder.getRawJwt(), caseId);
         } catch (Exception e) {
             log.warn("[MCP-GW:queryPersonZoneStatus] downstream error: {}", e.getMessage());
@@ -124,7 +124,7 @@ public class PoliceMcpTools {
     /**
      * 工具 5（公共权威知识库）：检索现行有效法律法规条文（无个人涉密数据，不强制校验民警 JWT）。
      * <p>
-     * 透传策略：将可选的 {@code lawName} / {@code articleNo} 交给 8084 触发 Self-Query 精确过滤；
+     * 透传策略：将可选的 {@code lawName} / {@code articleNo} 交给 {@code rag-server} 触发 Self-Query 精确过滤；
      * 返回前裁剪掉内部调试排序字段，同时原样透出 {@code queryType} 与 {@code filterNote}（如某法典未收录提示），
      * 防止上游大模型在未命中时凭记忆编造法条。
      */
@@ -136,7 +136,7 @@ public class PoliceMcpTools {
             @ToolParam(description = "可选：仅当民警明确查询具体条号时填写规范中文条号（如 第二百九十二条、第一百三十三条之一）；普通案情检索留空", required = false) String articleNo) {
         log.info("[MCP-GW:searchActiveLaws] query={} lawName={} articleNo={}", query, lawName, articleNo);
         try {
-            // 1. 转发 8084 执行现行有效法条 Top-5 检索（含 Self-Query 法典与精确条号约束）
+            // 1. 转发 rag-server 执行现行有效法条 Top-5 检索（含 Self-Query 法典与精确条号约束）
             RagContractDtos.LawSearchTraceDto trace = downstreamClient.searchActiveLaws(query, 5, lawName, articleNo);
             // 2. 裁剪掉仅用于工程调试的召回中间排名字段，构造对大模型友好的精简法条列表
             List<Map<String, Object>> laws = createLaws(trace);
@@ -159,7 +159,7 @@ public class PoliceMcpTools {
     }
 
     /**
-     * 将 8084 返回的完整 {@link RagContractDtos.LawSearchHitDto} 裁剪为高信噪比精简结构。
+     * 将法律检索服务返回的完整 {@link RagContractDtos.LawSearchHitDto} 裁剪为高信噪比精简结构。
      * <p>
      * 为什么需要裁剪：去除 {@code bm25Rank}、{@code knnRank}、{@code rrfScore}、{@code lawCode} 等内部检索工程调试字段，
      * 仅保留法名、版本、条号、生效日期、权威全文与精排分，既节省 LLM 上下文窗口 Token，也减少噪声干扰引用准确性。

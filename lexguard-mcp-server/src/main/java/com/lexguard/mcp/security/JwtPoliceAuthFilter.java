@@ -25,7 +25,7 @@ import java.io.IOException;
  * <ol>
  *   <li>校验请求头中的 {@code Authorization: Bearer <jwt>}：若携带令牌但签名非法或已过期，立即返回 HTTP 401 短路拒绝；</li>
  *   <li>将验签还原的权威 {@link PolicePrincipal} 与原始 JWT 写入 {@link PoliceContextHolder}，
- *       供 {@link com.lexguard.mcp.tool.PoliceMcpTools} 校验身份并原样透传给 {@code biz-server} (8083) 执行统一 ABAC 过滤；</li>
+ *       供 {@link com.lexguard.mcp.tool.PoliceMcpTools} 校验身份并原样透传给 {@code biz-server}（业务中台）执行统一 ABAC 过滤；</li>
  *   <li>允许不带 Token 的协议探测与健康检查请求放行（如 MCP {@code initialize} / {@code tools/list}、{@code /api/mcp/health}），
  *       但任何涉密业务工具执行时都会经 {@code requirePrincipal()} 强制检查，无主体必拒绝；</li>
  *   <li>在 {@code finally} 块中无条件调用 {@link PoliceContextHolder#clear()}，彻底杜绝 Tomcat 线程池复用引发的跨民警身份串号。</li>
@@ -44,7 +44,7 @@ public class JwtPoliceAuthFilter extends OncePerRequestFilter {
     protected void doFilterInternal(@NonNull HttpServletRequest request,
                                     @NonNull HttpServletResponse response,
                                     @NonNull FilterChain filterChain) throws ServletException, IOException {
-        // 1. 提取 HTTP Authorization 请求头（由 8081 MCP 客户端从当前会话民警身份透传而来）
+        // 1. 提取 HTTP Authorization 请求头（由 ai-server MCP 客户端从当前会话民警身份透传而来）
         String authHeader = request.getHeader(HttpHeaders.AUTHORIZATION);
         try {
             // 2. 仅对 Bearer 令牌执行密码学验签；未携带时保留空上下文以放行 MCP 握手与公开法条查询
@@ -53,7 +53,7 @@ public class JwtPoliceAuthFilter extends OncePerRequestFilter {
                 if (!token.isEmpty()) {
                     try {
                         PolicePrincipal principal = jwtTokenProvider.parseToken(token);
-                        // 同时缓存解析主体与原始 token：前者用于网关入口鉴权与审计日志，后者原样透传给 8083 做二次验签
+                        // 同时缓存解析主体与原始 token：前者用于网关入口鉴权与审计日志，后者原样透传给 biz-server 做二次验签
                         PoliceContextHolder.set(principal, token);
                     } catch (Exception e) {
                         // 令牌被篡改、密钥不匹配或已过期：直接以统一 JSON 格式返回 401 阻断，不进入后续工具链路

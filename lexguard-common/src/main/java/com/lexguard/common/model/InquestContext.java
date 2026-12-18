@@ -8,12 +8,12 @@ import lombok.NoArgsConstructor;
 import java.util.List;
 
 /**
- * 服务端根据 {@code inquestId} 从权威业务库（lexguard-biz-server 8083）回填的审讯上下文。
+ * 服务端根据 {@code inquestId} 从权威业务库（{@code lexguard-biz-server} 业务中台）回填的审讯上下文。
  * <p>
  * 安全与架构不变式：
  * <ul>
  *   <li>禁止由前端直接透传案件、人员或办案单位字段，所有关键属性必须由服务端按 {@code inquestId} 回填以防篡改越权；</li>
- *   <li>作为 8081（ai-server）审讯质检工作流、8083（biz-server）笔录 ES 投影与 Neo4j 图谱重建的统一上下文载体。</li>
+ *   <li>作为 {@code ai-server} 审讯质检工作流、{@code biz-server} 笔录 ES 投影与 Neo4j 图谱重建的统一上下文载体。</li>
  * </ul>
  */
 @Data

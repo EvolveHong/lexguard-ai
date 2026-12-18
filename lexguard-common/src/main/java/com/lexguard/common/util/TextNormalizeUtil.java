@@ -12,10 +12,10 @@ import org.apache.commons.text.similarity.LevenshteinDistance;
  * <p>
  * 支撑全平台三大核心定位与对齐算法：
  * <ul>
- *   <li><b>L1.5 归一化精确重定位</b>（8081）：当大模型返回的引文与原文仅存在空格或全/半角标点差异时，
+ *   <li><b>L1.5 归一化精确重定位</b>（{@code ai-server}）：当大模型返回的引文与原文仅存在空格或全/半角标点差异时，
  *       在归一化串中定位后通过 {@link NormalizedText#origIndexMap()} 反推原 {@code plainText} 的精确起止下标；</li>
- *   <li><b>L2 滑窗编辑距离重定位</b>（8081）：在笔录窗口内利用 {@link #levenshteinSimilarity(String, String)} 容错找回偏移；</li>
- *   <li><b>Neo4j 实体 L3 疑似对齐</b>（8083）：利用 {@link #toPinyin(String)} 识别同音异形人名（如“李明”与“李铭”）
+ *   <li><b>L2 滑窗编辑距离重定位</b>（{@code ai-server}）：在笔录窗口内利用 {@link #levenshteinSimilarity(String, String)} 容错找回偏移；</li>
+ *   <li><b>Neo4j 实体 L3 疑似对齐</b>（{@code biz-server}）：利用 {@link #toPinyin(String)} 识别同音异形人名（如“李明”与“李铭”）
  *       并结合 {@link #jaroWinkler(String, String)} 计算疑似同一实体相似度。</li>
  * </ul>
  */

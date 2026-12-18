@@ -1,7 +1,9 @@
 package com.lexguard.biz;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lexguard.biz.event.InquestEventPublisher;
 import com.lexguard.biz.infrastructure.entity.CaseInfoEntity;
+import com.lexguard.biz.infrastructure.entity.InquestInfoEntity;
 import com.lexguard.biz.infrastructure.entity.PersonInfoEntity;
 import com.lexguard.biz.infrastructure.mapper.CaseInfoMapper;
 import com.lexguard.biz.infrastructure.mapper.ElementDictMapper;
@@ -10,20 +12,32 @@ import com.lexguard.biz.infrastructure.mapper.PersonInfoMapper;
 import com.lexguard.biz.infrastructure.mapper.PrintAuditMapper;
 import com.lexguard.biz.service.CaseGraphService;
 import com.lexguard.biz.service.InquestBizService;
+import com.lexguard.biz.service.NoteEsService;
+import com.lexguard.common.api.BizException;
+import com.lexguard.common.dto.BizContractDtos;
+import com.lexguard.common.event.InquestSavedEvent;
 import com.lexguard.common.security.PoliceContextHolder;
 import com.lexguard.common.security.PolicePrincipal;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -84,6 +98,9 @@ class BizAbacAndGraphTest {
                 personMapper,
                 Mockito.mock(ElementDictMapper.class),
                 Mockito.mock(PrintAuditMapper.class),
+                Mockito.mock(NoteEsService.class),
+                Mockito.mock(InquestEventPublisher.class),
+                Mockito.mock(TransactionTemplate.class),
                 new ObjectMapper()
         );
 
@@ -130,5 +147,133 @@ class BizAbacAndGraphTest {
         assertEquals(real1, real2);
         assertTrue(real1.startsWith("ID_"));
         assertFalse(real1.contains("19900101"));
+    }
+
+    /**
+     * 验证业务中台笔录权威保存的完整事件驱动闭环与 ABAC 写防线：
+     * <ul>
+     *   <li>跨所民警 {@code P10086} 越权保存城西所笔录 {@code INQ_9003} → 抛出 403 且绝不触发写库、ES 投影与事件发布；</li>
+     *   <li>有权民警 {@code P10086} 保存本案笔录 {@code INQ_9001} → 落盘 MySQL、本地投影 ES 并投递含权威 {@code deltaChars} 的 {@link InquestSavedEvent}。</li>
+     * </ul>
+     */
+    @Test
+    void saveInquestNoteShouldEnforceAbacProjectEsAndPublishEvent() {
+        InquestInfoMapper inquestMapper = Mockito.mock(InquestInfoMapper.class);
+        CaseInfoMapper caseMapper = Mockito.mock(CaseInfoMapper.class);
+        PersonInfoMapper personMapper = Mockito.mock(PersonInfoMapper.class);
+        NoteEsService noteEsService = Mockito.mock(NoteEsService.class);
+        InquestEventPublisher publisher = Mockito.mock(InquestEventPublisher.class);
+
+        CaseInfoEntity c001 = new CaseInfoEntity();
+        c001.setCaseId("C001");
+        c001.setCaseName("张某城东棋牌室组织赌博案");
+        c001.setOrgId("ORG_CHENGDONG");
+        c001.setOrgName("城东派出所");
+        c001.setOrgPath("3301/330102");
+        c001.setHandlerIds("[\"P10086\"]");
+
+        CaseInfoEntity c002 = new CaseInfoEntity();
+        c002.setCaseId("C002");
+        c002.setCaseName("王某城西小区盗窃案");
+        c002.setOrgId("ORG_CHENGXI");
+        c002.setOrgName("城西派出所");
+        c002.setOrgPath("3301/330103");
+        c002.setHandlerIds("[\"P20001\"]");
+
+        PersonInfoEntity p1 = new PersonInfoEntity();
+        p1.setPersonId("PER_001");
+        p1.setPersonName("张某");
+        p1.setPersonRole("嫌疑人");
+
+        PersonInfoEntity p3 = new PersonInfoEntity();
+        p3.setPersonId("PER_003");
+        p3.setPersonName("王某");
+        p3.setPersonRole("嫌疑人");
+
+        InquestInfoEntity inq1 = new InquestInfoEntity();
+        inq1.setInquestId("INQ_9001");
+        inq1.setDocumentId("D001");
+        inq1.setCaseId("C001");
+        inq1.setPersonId("PER_001");
+        inq1.setRecordType("讯问笔录");
+
+        InquestInfoEntity inq3 = new InquestInfoEntity();
+        inq3.setInquestId("INQ_9003");
+        inq3.setDocumentId("D003");
+        inq3.setCaseId("C002");
+        inq3.setPersonId("PER_003");
+        inq3.setRecordType("讯问笔录");
+
+        when(inquestMapper.selectById("INQ_9001")).thenReturn(inq1);
+        when(inquestMapper.selectById("INQ_9003")).thenReturn(inq3);
+        when(caseMapper.selectById("C001")).thenReturn(c001);
+        when(caseMapper.selectById("C002")).thenReturn(c002);
+        when(personMapper.selectById("PER_001")).thenReturn(p1);
+        when(personMapper.selectById("PER_003")).thenReturn(p3);
+        when(noteEsService.projectNoteAndComputeDelta(any(), any()))
+                .thenReturn(BizContractDtos.NoteProjectResponse.builder().totalChars(128).deltaChars(64).build());
+        when(publisher.publishInquestSaved(any())).thenReturn(true);
+
+        TransactionTemplate transactionTemplate = Mockito.mock(TransactionTemplate.class);
+        doAnswer(inv -> {
+            Consumer<TransactionStatus> action = inv.getArgument(0);
+            action.accept(null);
+            return null;
+        }).when(transactionTemplate).executeWithoutResult(any());
+
+        InquestBizService service = new InquestBizService(
+                inquestMapper, caseMapper, personMapper,
+                Mockito.mock(ElementDictMapper.class), Mockito.mock(PrintAuditMapper.class),
+                noteEsService, publisher, transactionTemplate, new ObjectMapper()
+        );
+
+        PolicePrincipal p10086 = new PolicePrincipal(
+                "P10086", "张警官", "ORG_CHENGDONG", "城东派出所", "3301/330102",
+                List.of(PolicePrincipal.ROLE_HANDLER), null
+        );
+        PoliceContextHolder.set(p10086, "dummy");
+
+        BizContractDtos.InquestSaveRequest saveReq = BizContractDtos.InquestSaveRequest.builder()
+                .noteSegments(List.of("<p p_id=\"QA_01\" class=\"answer\">答：我在城东棋牌室组织打牌并抽水。</p>"))
+                .triggerType(2)
+                .build();
+
+        // 1. 跨所越权读/写保护：P10086 试图读取或修改 C002 的 INQ_9003，必须抛 403 且零副作用
+        BizException readEx = assertThrows(BizException.class, () -> service.getInquestDetail("INQ_9003"));
+        assertEquals(403, readEx.getCode());
+        BizException ex = assertThrows(BizException.class, () -> service.saveInquestNote("INQ_9003", saveReq));
+        assertEquals(403, ex.getCode());
+        verify(transactionTemplate, never()).executeWithoutResult(any());
+        verify(inquestMapper, never()).updateById(any(InquestInfoEntity.class));
+        verify(noteEsService, never()).projectNoteAndComputeDelta(any(), any());
+        verify(publisher, never()).publishInquestSaved(any());
+
+        // 2. 合法承办人保存本案笔录（triggerType=2）：MySQL 更新 → 本地 ES 投影 → 投递领域事件
+        BizContractDtos.InquestSaveResponse resp = service.saveInquestNote("INQ_9001", saveReq);
+        assertTrue(resp.isSaved());
+        assertTrue(resp.isEventPublished());
+        assertEquals(128, resp.getTotalChars());
+        assertEquals(64, resp.getDeltaChars());
+        verify(transactionTemplate).executeWithoutResult(any());
+        verify(inquestMapper).updateById(inq1);
+        verify(noteEsService).projectNoteAndComputeDelta(any(), any());
+
+        ArgumentCaptor<InquestSavedEvent> eventCaptor = ArgumentCaptor.forClass(InquestSavedEvent.class);
+        verify(publisher).publishInquestSaved(eventCaptor.capture());
+        assertEquals("INQ_9001", eventCaptor.getValue().getInquestId());
+        assertEquals("D001", eventCaptor.getValue().getDocumentId());
+        assertEquals(64, eventCaptor.getValue().getDeltaChars());
+        assertEquals(2, eventCaptor.getValue().getTriggerType());
+        assertEquals("P10086", eventCaptor.getValue().getOperatorId());
+
+        // 3. 静默落盘（triggerType=0，如前端采纳质检一键替换）：写 MySQL + 投影 ES，但不投递 AI 重算事件
+        BizContractDtos.InquestSaveRequest silentReq = BizContractDtos.InquestSaveRequest.builder()
+                .noteSegments(List.of("<p p_id=\"QA_01\" class=\"answer\">答：我在城东棋牌室组织打牌并抽水。</p>"))
+                .triggerType(0)
+                .build();
+        BizContractDtos.InquestSaveResponse silentResp = service.saveInquestNote("INQ_9001", silentReq);
+        assertTrue(silentResp.isSaved());
+        assertFalse(silentResp.isEventPublished());
+        verify(publisher, Mockito.times(1)).publishInquestSaved(any());
     }
 }

@@ -18,9 +18,9 @@ import java.util.stream.Collectors;
  *
  * <p>职责：
  * <ul>
- *   <li>通过内部确定性 RPC 直调 8083 biz-server 获取权威三标识（{@code inquestId/documentId/caseId}）、笔录原文片段及适用六要素字典；</li>
+ *   <li>通过内部确定性 RPC 直调 {@code biz-server} 获取权威三标识（{@code inquestId/documentId/caseId}）、笔录原文片段及适用六要素字典；</li>
  *   <li>构建整轮分析跨 L1/L2/L3 完全一致的静态 {@code systemPrompt}，配合大模型 Prefix Caching 机制最大化 KV Cache 复用率、压低 TTFT 与调用成本；</li>
- *   <li>统一格式化 8084 rag-server 检索返回的现行有效法条，供涉法质检（W3）与智能量裁（L2-B）注入 Prompt。</li>
+ *   <li>统一格式化 {@code rag-server} 检索返回的现行有效法条，供涉法质检（W3）与智能量裁（L2-B）注入 Prompt。</li>
  * </ul>
  */
 @Service
@@ -31,7 +31,7 @@ public class InquestContextLoader {
     private final PromptTemplateProvider promptManager;
 
     /**
-     * 按审讯 ID 从 8083 biz-server 拉取完整权威上下文（基础三标识、最新已存笔录 HTML 片段、适用六要素字典）。
+     * 按审讯 ID 从 {@code biz-server} 拉取完整权威上下文（基础三标识、最新已存笔录 HTML 片段、适用六要素字典）。
      */
     public BizContractDtos.InquestContextResponse loadFullContext(String inquestId) {
         return bizClient.getInquestContext(inquestId);
@@ -71,7 +71,7 @@ public class InquestContextLoader {
     }
 
     /**
-     * 将 8084 rag-server 检索返回的 Top-K 现行有效法条格式化为带编号、版本、生效日期与条号的清晰文本，
+     * 将 {@code rag-server} 检索返回的 Top-K 现行有效法条格式化为带编号、版本、生效日期与条号的清晰文本，
      * 供模型作为“闭卷权威法源”直接引用，杜绝凭记忆编造法条。
      */
     public static String formatRagLaws(List<RagContractDtos.LawSearchHitDto> hits) {

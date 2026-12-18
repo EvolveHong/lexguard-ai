@@ -1,8 +1,13 @@
 package com.lexguard.biz.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lexguard.biz.infrastructure.entity.CaseInfoEntity;
 import com.lexguard.biz.infrastructure.entity.PersonInfoEntity;
+import com.lexguard.biz.infrastructure.mapper.CaseInfoMapper;
 import com.lexguard.biz.infrastructure.mapper.PersonInfoMapper;
+import com.lexguard.common.api.BizException;
 import com.lexguard.common.dto.BizContractDtos;
 import com.lexguard.common.model.InquestContext;
 import com.lexguard.common.model.LexGuardConstants;
@@ -36,9 +41,9 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>上下游调用方：
  * <ul>
- *   <li><b>8081 Workflow 引擎</b>：经 {@code /internal/biz/graph/rebuild} 异步触发单案图谱重建；</li>
+ *   <li><b>AI 编排服务</b>：经 {@code /internal/biz/graph/rebuild} 异步触发单案图谱重建；</li>
  *   <li><b>前端图谱面板</b>：经 {@code /api/graph/{caseId}} 查询单案可视化节点与关系边；</li>
- *   <li><b>8082 MCP 网关（透传民警 JWT）</b>：经 {@code /internal/biz/graph/person} 执行带实时 ABAC 下推的人员关系检索。</li>
+ *   <li><b>MCP 网关（透传民警 JWT）</b>：经 {@code /internal/biz/graph/person} 执行带实时 ABAC 下推的人员关系检索。</li>
  * </ul>
  *
  * <p>核心架构不变式：
@@ -61,16 +66,22 @@ public class CaseGraphService {
 
     private final Driver neo4jDriver;
     private final RedissonClient redissonClient;
+    private final CaseInfoMapper caseInfoMapper;
     private final PersonInfoMapper personInfoMapper;
+    private final ObjectMapper objectMapper;
     private final ExecutorService graphExecutor;
 
     public CaseGraphService(Driver neo4jDriver,
                             RedissonClient redissonClient,
+                            CaseInfoMapper caseInfoMapper,
                             PersonInfoMapper personInfoMapper,
+                            ObjectMapper objectMapper,
                             @Qualifier("graphExecutor") ExecutorService graphExecutor) {
         this.neo4jDriver = neo4jDriver;
         this.redissonClient = redissonClient;
+        this.caseInfoMapper = caseInfoMapper;
         this.personInfoMapper = personInfoMapper;
+        this.objectMapper = objectMapper;
         this.graphExecutor = graphExecutor;
     }
 
@@ -110,7 +121,7 @@ public class CaseGraphService {
     }
 
     /**
-     * 异步投递单案图谱重建任务至独立守护线程池 {@code graphExecutor}，避免阻塞 8081 Workflow 主分析链路。
+     * 异步投递单案图谱重建任务至独立守护线程池 {@code graphExecutor}，避免阻塞 ai-server 主分析链路。
      */
     public void rebuildCaseGraphAsync(BizContractDtos.GraphRebuildRequest req) {
         graphExecutor.execute(() -> rebuildCaseGraphSync(req));
@@ -314,8 +325,23 @@ public class CaseGraphService {
 
     /**
      * 查询指定案件的全案关系图谱（供前端图谱可视化组件展示），按 {@code case_id} 聚合去重节点与有向边列表。
+     * <p>强制执行与 MCP/业务保存一致的实时 ABAC 权限校验，防止跨所民警通过前端图谱页越权查看他案涉密关系网。
      */
     public Map<String, Object> queryCaseGraph(String caseId) {
+        PolicePrincipal principal = PoliceContextHolder.getPrincipal();
+        if (principal == null) {
+            throw new SecurityException("未携带有效民警 JWT 身份凭证，拒绝访问案件关系图谱");
+        }
+        CaseInfoEntity ci = caseInfoMapper.selectById(caseId);
+        if (ci == null) {
+            throw new BizException(404, "未找到案件 " + caseId);
+        }
+        List<String> handlers = parseHandlerIds(ci.getHandlerIds());
+        if (!principal.canAccessCase(ci.getOrgId(), ci.getOrgPath(), handlers)) {
+            log.warn("[ABAC_DENIED] user={} tried to query case graph caseId={} owned by {}",
+                    principal.userId(), caseId, ci.getOrgId());
+            throw new BizException(403, "无权查看案件 " + caseId + "（" + ci.getCaseName() + "）的关系图谱（ABAC 权限拦截：非本案承办民警或上级审核员）");
+        }
         Map<String, Map<String, Object>> nodeMap = new LinkedHashMap<>();
         List<Map<String, Object>> edgeList = new ArrayList<>();
         try (Session session = neo4jDriver.session()) {
@@ -361,7 +387,7 @@ public class CaseGraphService {
     }
 
     /**
-     * 供 8082 MCP 网关透传 JWT 调用的涉案人员关系图谱查询（ABAC 过滤直接下推至 Cypher 边属性）。
+     * 供 MCP 网关透传 JWT 调用的涉案人员关系图谱查询（ABAC 过滤直接下推至 Cypher 边属性）。
      *
      * <p>权限隔离规则：
      * <ul>
@@ -507,5 +533,18 @@ public class CaseGraphService {
         if (u.contains("ORG") || u.contains("WORK")) return "ORG";
         if (u.contains("ACCOMPLICE") || u.contains("KNOW") || u.contains("PAY")) return "PERSON";
         return "ITEM";
+    }
+
+    /** 将案件主数据中的办案人警号 JSON 数组安全解析为字符串列表 */
+    private List<String> parseHandlerIds(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            return objectMapper.readValue(rawJson, new TypeReference<>() {
+            });
+        } catch (Exception e) {
+            return List.of();
+        }
     }
 }

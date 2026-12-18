@@ -2,9 +2,9 @@
  * 前端统一 API 请求与 JWT 鉴权客户端
  *
  * 职责：
- * - 维护跨所有页面共享的民警 JWT 令牌状态（由 App.vue 调用 8083 模拟登录后写入）；
+ * - 维护跨所有页面共享的民警 JWT 令牌状态（由 App.vue 调用业务中台模拟登录后写入）；
  * - 统一管理多微服务路径解析（同时支持开发代理/网关同源模式与 .env 直连模式）；
- * - 为所有 fetch 请求自动注入 `Authorization: Bearer <jwt>` 请求头，实现 8081/8083/8084 全链路 ABAC 身份透传；
+ * - 为所有 fetch 请求自动注入 `Authorization: Bearer <jwt>` 请求头，实现 ai-server / biz-server / rag-server 全链路 ABAC 身份透传；
  * - 统一校验并解包后端 `ApiResponse<T> { code, message, data }` 响应结构。
  */
 import { ref } from 'vue';
@@ -34,7 +34,7 @@ export function authHeaders(extra = {}) {
 /**
  * 统一解析多微服务后端请求路径（分流规则与 vite.config.js / 生产 Nginx 保持严格一致）：
  * - 开发代理 / 生产网关模式（默认）：环境变量均为空，返回同源相对路径 `/api/...`，由代理层转发免跨域；
- * - 直连模式：若在 `.env` 配置了 `VITE_RAG_BASE` / `VITE_BIZ_BASE` / `VITE_AI_BASE`，按前缀自动拼接对应服务地址。
+ * - 直连模式：若在 `.env` 配置了 `VITE_RAG_BASE` / `VITE_BIZ_BASE` / `VITE_AI_BASE`（分别指向 `rag-server` / `biz-server` / `ai-server` 网关或服务地址），按前缀自动拼接对应服务地址。
  *
  * @param {string} url 相对 API 路径（如 `/api/law/list`）或完整 URL
  * @returns {string} 可直接交给 fetch / EventSource 使用的最终地址
@@ -47,21 +47,22 @@ export function resolveApiUrl(url) {
   const bizBase = import.meta.env.VITE_BIZ_BASE || '';
   const aiBase = import.meta.env.VITE_AI_BASE || '';
 
-  // 法规知识库与混合检索 -> lexguard-rag-server (:8084)
+  // 法规知识库与混合检索 -> lexguard-rag-server（法律检索服务）
   if (url.startsWith('/api/law') || url.startsWith('/api/rag')) {
     return ragBase + url;
   }
-  // 民警鉴权、笔录原文、红线词表、案件图谱与业务接口 -> lexguard-biz-server (:8083)
+  // 民警鉴权、笔录原文、红线词表、案件图谱与业务接口 -> lexguard-biz-server（业务中台）
   if (
     url.startsWith('/api/auth') ||
     url.startsWith('/api/inquest') ||
     url.startsWith('/api/dict') ||
     url.startsWith('/api/graph') ||
+    url.startsWith('/api/admin') ||
     url.startsWith('/api/biz')
   ) {
     return bizBase + url;
   }
-  // 审讯分析、流式问答、离线评测与系统状态监控 -> lexguard-ai-server (:8081)
+  // 审讯分析、流式问答、离线评测与系统状态监控 -> lexguard-ai-server（AI 编排服务）
   return aiBase + url;
 }
 

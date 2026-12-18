@@ -3,6 +3,7 @@ package com.lexguard.biz.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lexguard.biz.event.InquestEventPublisher;
 import com.lexguard.biz.infrastructure.entity.CaseInfoEntity;
 import com.lexguard.biz.infrastructure.entity.ElementDictEntity;
 import com.lexguard.biz.infrastructure.entity.InquestInfoEntity;
@@ -15,7 +16,9 @@ import com.lexguard.biz.infrastructure.mapper.PersonInfoMapper;
 import com.lexguard.biz.infrastructure.mapper.PrintAuditMapper;
 import com.lexguard.common.api.BizException;
 import com.lexguard.common.dto.BizContractDtos;
+import com.lexguard.common.event.InquestSavedEvent;
 import com.lexguard.common.model.InquestContext;
+import com.lexguard.common.model.NoteQaVo;
 import com.lexguard.common.security.PoliceContextHolder;
 import com.lexguard.common.security.PolicePrincipal;
 import com.lexguard.common.util.NoteHtmlParser;
@@ -23,11 +26,14 @@ import com.lexguard.common.util.PiiMaskUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * 案件主数据、审讯笔录上下文、六要素规范字典、办案区状态核查（ABAC 唯一收口）与打印审计核心领域服务。
@@ -35,9 +41,9 @@ import java.util.Map;
  * <p>上下游调用方与职责划分：
  * <ul>
  *   <li><b>前端笔录工作台（{@code InquestController}）</b>：拉取审讯摘要列表与单场审讯结构化问答详情；</li>
- *   <li><b>8081 Workflow 引擎（{@code BizInternalController}）</b>：装配强校验三标识的权威审讯上下文、
+ *   <li><b>AI 编排服务（{@code BizInternalController}）</b>：装配强校验三标识的权威审讯上下文、
  *       按笔录类型/案由过滤六要素字典、持久化打印拦截/强制放行审计流水；</li>
- *   <li><b>8082 MCP 网关（透传民警 JWT）</b>：执行授权案件目录实体解析（防存在性探测）及实时 ABAC 办案区状态核查（证件脱敏）。</li>
+ *   <li><b>MCP 网关（透传民警 JWT）</b>：执行授权案件目录实体解析（防存在性探测）及实时 ABAC 办案区状态核查（证件脱敏）。</li>
  * </ul>
  */
 @Slf4j
@@ -50,18 +56,25 @@ public class InquestBizService {
     private final PersonInfoMapper personMapper;
     private final ElementDictMapper elementDictMapper;
     private final PrintAuditMapper printAuditMapper;
+    private final NoteEsService noteEsService;
+    private final InquestEventPublisher inquestEventPublisher;
+    private final TransactionTemplate transactionTemplate;
     private final ObjectMapper objectMapper;
 
     /**
      * 查询全部审讯场次摘要列表（聚合所属案件及被讯问/询问人基础信息），供前端左侧笔录列表渲染。
+     * <p>若当前线程携带民警身份，附带 {@code authorized} 标记供前端区分本所可办案件与跨所 ABAC 测试案件，但不返回任何正文内容。
      */
     public List<Map<String, Object>> listInquests() {
+        PolicePrincipal principal = PoliceContextHolder.getPrincipal();
         List<InquestInfoEntity> inquests = inquestMapper.selectList(new LambdaQueryWrapper<InquestInfoEntity>()
                 .orderByAsc(InquestInfoEntity::getInquestId));
         List<Map<String, Object>> list = new ArrayList<>();
         for (InquestInfoEntity inq : inquests) {
             CaseInfoEntity ci = caseMapper.selectById(inq.getCaseId());
             PersonInfoEntity pi = personMapper.selectById(inq.getPersonId());
+            boolean authorized = principal != null && ci != null
+                    && principal.canAccessCase(ci.getOrgId(), ci.getOrgPath(), parseJsonList(ci.getHandlerIds()));
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("inquestId", inq.getInquestId());
             row.put("documentId", inq.getDocumentId());
@@ -73,6 +86,7 @@ public class InquestBizService {
             row.put("recordType", inq.getRecordType());
             row.put("personName", pi == null ? "" : pi.getPersonName());
             row.put("personRole", pi == null ? "" : pi.getPersonRole());
+            row.put("authorized", authorized);
             list.add(row);
         }
         return list;
@@ -80,14 +94,24 @@ public class InquestBizService {
 
     /**
      * 查询单场审讯完整详情（案件、涉案人、原始 HTML 分段及经 {@link NoteHtmlParser} 解析后的结构化问答行），
-     * 供前端笔录工作台展示；审讯记录不存在时抛出 404 {@link BizException}。
+     * 供前端笔录工作台展示；强制执行实时 ABAC 读权限校验，严防跨所越权窥视审讯笔录原文。
      */
     public Map<String, Object> getInquestDetail(String inquestId) {
+        PolicePrincipal principal = requirePrincipal();
         InquestInfoEntity inq = inquestMapper.selectById(inquestId);
         if (inq == null) {
             throw new BizException(404, "未找到审讯记录 " + inquestId);
         }
         CaseInfoEntity ci = caseMapper.selectById(inq.getCaseId());
+        if (ci == null) {
+            throw new BizException(404, "未找到审讯关联案件 " + inq.getCaseId());
+        }
+        List<String> handlers = parseJsonList(ci.getHandlerIds());
+        if (!principal.canAccessCase(ci.getOrgId(), ci.getOrgPath(), handlers)) {
+            log.warn("[ABAC_DENIED] user={} tried to read inquest={} of case={} owned by {}",
+                    principal.userId(), inquestId, ci.getCaseId(), ci.getOrgId());
+            throw new BizException(403, "无权查看案件 " + ci.getCaseId() + " 的审讯笔录（ABAC 权限拦截：非本案承办民警或上级审核员）");
+        }
         PersonInfoEntity pi = personMapper.selectById(inq.getPersonId());
         List<String> segments = parseJsonList(inq.getRawHtmlJson());
         Map<String, Object> res = new LinkedHashMap<>();
@@ -103,7 +127,133 @@ public class InquestBizService {
     }
 
     /**
-     * 供 8081 Workflow 引擎调用的权威审讯上下文装配接口：
+     * 审讯笔录权威保存主流程（归属基础业务中台写操作，严格 ABAC + 事务提交后本地 CQRS 投影 + 领域事件异步驱动 AI）：
+     * <ol>
+     *   <li><b>实时 ABAC 写权限校验</b>：确认当前登录民警有权操作该笔录所属案件，严防跨所越权篡改；</li>
+     *   <li><b>编程式短事务落库 MySQL</b>：经 {@link TransactionTemplate} 更新 {@code lg_inquest_info.raw_html_json}
+     *       （若 {@code triggerType == 3} 同步记录审讯结束时间 {@code end_time}），避免在事务内调用 ES/Redis 长时间占死数据库连接；</li>
+     *   <li><b>事务提交后本地 CQRS 投影</b>：由业务中台直接投影至 ES {@code lg_note_qa} 并计算权威 {@code totalChars / deltaChars}，
+     *       保障 MySQL 与 ES 读模型天然一致且零 AI 依赖；</li>
+     *   <li><b>事件驱动解耦触发 AI</b>：投递 {@link InquestSavedEvent} 至持久化事件流（Redis Streams / RocketMQ SPI），
+     *       由 ai-server 消费者组异步竞争消费；即便 AI 服务宕机或事件通道抖动，核心笔录保存依然 100% 成功不受阻断。</li>
+     * </ol>
+     */
+    public BizContractDtos.InquestSaveResponse saveInquestNote(String inquestId,
+                                                               BizContractDtos.InquestSaveRequest req) {
+        PolicePrincipal principal = requirePrincipal();
+        if (req == null || req.getNoteSegments() == null || req.getNoteSegments().isEmpty()) {
+            throw new BizException(400, "笔录内容不能为空，请至少保留一条有效问答段落");
+        }
+
+        // 1. 加载三标识并执行实时 ABAC 写权限校验，拒绝跨所或非承办人越权修改笔录
+        InquestInfoEntity inq = inquestMapper.selectById(inquestId);
+        if (inq == null) {
+            throw new BizException(404, "未找到审讯记录 " + inquestId);
+        }
+        CaseInfoEntity ci = caseMapper.selectById(inq.getCaseId());
+        PersonInfoEntity pi = personMapper.selectById(inq.getPersonId());
+        if (ci == null || pi == null) {
+            throw new BizException(500, "案件或涉案人核心三标识缺失，无法保存笔录");
+        }
+        List<String> handlers = parseJsonList(ci.getHandlerIds());
+        if (!principal.canAccessCase(ci.getOrgId(), ci.getOrgPath(), handlers)) {
+            log.warn("[ABAC_DENIED] user={} tried to save inquest={} of case={} owned by {}",
+                    principal.userId(), inquestId, ci.getCaseId(), ci.getOrgId());
+            throw new BizException(403, "无权修改案件 " + ci.getCaseId() + " 的审讯笔录（ABAC 权限拦截：非本案承办民警或上级审核员）");
+        }
+
+        // 2. 统一由后端权威清洗校验，防止空壳 HTML 落库
+        List<NoteQaVo> parsedLines = NoteHtmlParser.parseSegments(req.getNoteSegments());
+        if (parsedLines.isEmpty()) {
+            throw new BizException(400, "笔录清洗后无有效正文内容，请检查输入段落");
+        }
+
+        String rawHtmlJson;
+        try {
+            rawHtmlJson = objectMapper.writeValueAsString(req.getNoteSegments());
+        } catch (Exception e) {
+            throw new BizException(500, "笔录 JSON 序列化失败: " + e.getMessage());
+        }
+
+        // triggerType: 0=静默保存（仅落盘 MySQL + ES 投影，不触发新一轮 AI 分析），1=自动保存，2=手动全量分析，3=结束审讯并保存
+        int triggerType = (req.getTriggerType() >= 0 && req.getTriggerType() <= 3) ? req.getTriggerType() : 1;
+        LocalDateTime now = LocalDateTime.now();
+
+        // 3. 编程式短事务落盘 MySQL：事务提交后再做 ES 投影与事件发布，绝不让下游消费读到未提交脏状态
+        transactionTemplate.executeWithoutResult(status -> {
+            inq.setRawHtmlJson(rawHtmlJson);
+            inq.setUpdateTime(now);
+            if (triggerType == 3 && inq.getEndTime() == null) {
+                inq.setEndTime(now);
+            }
+            inquestMapper.updateById(inq);
+        });
+
+        // 4. 事务已提交：本地完成 ES lg_note_qa 投影并计算唯一权威的 totalChars / deltaChars
+        InquestContext ctx = InquestContext.builder()
+                .inquestId(inq.getInquestId())
+                .documentId(inq.getDocumentId())
+                .caseId(ci.getCaseId())
+                .caseNo(ci.getCaseNo())
+                .caseName(ci.getCaseName())
+                .caseType(ci.getCaseType())
+                .caseReason(ci.getCaseReason())
+                .recordType(inq.getRecordType())
+                .personId(pi.getPersonId())
+                .personName(pi.getPersonName())
+                .personIdNo(pi.getIdNo())
+                .personRole(pi.getPersonRole())
+                .inquestNum(inq.getInquestNum() == null ? 1 : inq.getInquestNum())
+                .orgId(ci.getOrgId())
+                .orgName(ci.getOrgName())
+                .orgPath(ci.getOrgPath())
+                .handlerIds(handlers)
+                .minor(ci.getIsMinor() != null && ci.getIsMinor() == 1)
+                .build();
+        BizContractDtos.NoteProjectResponse proj = noteEsService.projectNoteAndComputeDelta(ctx, parsedLines);
+        int totalChars = proj.getTotalChars();
+        int deltaChars = proj.getDeltaChars();
+
+        // 5. triggerType >= 1 时把「笔录已保存」事件写入 Redis Stream，由 ai-server 的 InquestSavedEventConsumer 消费并触发四层分析；
+        //    triggerType == 0 仅静默落盘不重算（避免采纳单条纠错时冲刷当前分析面板）
+        String eventId = "";
+        boolean published = false;
+        if (triggerType >= 1) {
+            eventId = "EVT_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+            InquestSavedEvent event = InquestSavedEvent.builder()
+                    .eventId(eventId)
+                    .inquestId(inq.getInquestId())
+                    .documentId(inq.getDocumentId())
+                    .caseId(ci.getCaseId())
+                    .triggerType(triggerType)
+                    .totalChars(totalChars)
+                    .deltaChars(deltaChars)
+                    .saveTimestamp(System.currentTimeMillis())
+                    .operatorId(principal.userId())
+                    .clientId(req.getClientId())
+                    .build();
+            published = inquestEventPublisher.publishInquestSaved(event);
+        }
+
+        log.info("[BIZ:saveInquest] saved inquestId={} docId={} user={} trigger={} totalChars={} deltaChars={} eventId={} published={}",
+                inquestId, inq.getDocumentId(), principal.userId(), triggerType, totalChars, deltaChars, eventId, published);
+
+        return BizContractDtos.InquestSaveResponse.builder()
+                .inquestId(inq.getInquestId())
+                .documentId(inq.getDocumentId())
+                .caseId(ci.getCaseId())
+                .saved(true)
+                .eventPublished(published)
+                .eventId(eventId)
+                .totalChars(totalChars)
+                .deltaChars(deltaChars)
+                .updateTime(now.toString())
+                .parsedLines(parsedLines)
+                .build();
+    }
+
+    /**
+     * 供 AI 编排服务调用的权威审讯上下文装配接口：
      * <ol>
      *   <li><b>核心三标识强校验</b>：必须同时存在审讯记录、案件主数据、涉案人档案，否则直接阻断拒绝 AI 盲跑；</li>
      *   <li><b>上下文快照构建</b>：组装包含组织路径、办案人列表、未成年人标识等权限与合规字段的 {@link InquestContext}；</li>
@@ -170,7 +320,7 @@ public class InquestBizService {
 
     /**
      * 按指定的笔录类型与案由独立查询适用的六要素字典（字典项对应字段为空串/null 时视为通用要素命中），
-     * 供 8081 Workflow 引擎按元数据动态拉取质检维度。
+     * 供 AI 编排服务按元数据动态拉取质检维度。
      */
     public List<BizContractDtos.ElementDictDto> loadElementsByMeta(String recordType, String caseReason) {
         List<ElementDictEntity> all = elementDictMapper.selectList(new LambdaQueryWrapper<ElementDictEntity>()
@@ -192,7 +342,7 @@ public class InquestBizService {
     }
 
     /**
-     * 供 8082 MCP 网关透传 JWT 调用的授权案件目录检索（Entity Resolution）：
+     * 供 MCP 网关透传 JWT 调用的授权案件目录检索（Entity Resolution）：
      * <ul>
      *   <li><b>实时 ABAC 先置过滤</b>：逐案校验 {@code principal.canAccessCase(orgId, orgPath, handlers)}，
      *       无权访问的他所案件在过滤层静默跳过，绝不返回“存在但无权”提示，严格贯彻防存在性探测；</li>
@@ -315,7 +465,7 @@ public class InquestBizService {
     }
 
     /**
-     * 供 8082 MCP 网关透传 JWT 调用的涉案人员办案区在区状态合规核查（唯一 ABAC 收口）：
+     * 供 MCP 网关透传 JWT 调用的涉案人员办案区在区状态合规核查（唯一 ABAC 收口）：
      * <ol>
      *   <li>直查 MySQL {@code lg_case_info} 做实时 ABAC 权限校验，越权访问明确返回 {@code authorized=false} 并记录拦截审计日志；</li>
      *   <li>校验通过后查询案件关联涉案人列表，身份证号强制经 {@link PiiMaskUtil#maskIdNo} 脱敏输出；</li>
@@ -373,7 +523,7 @@ public class InquestBizService {
     }
 
     /**
-     * 将 8081 Workflow 引擎上报的打印拦截或民警强制放行审计事件落库 MySQL {@code lg_print_audit} 表。
+     * 将 AI 编排服务上报的打印拦截或民警强制放行审计事件落库 MySQL {@code lg_print_audit} 表。
      */
     public void recordPrintAudit(BizContractDtos.PrintAuditRequest req) {
         PrintAuditEntity audit = new PrintAuditEntity();

@@ -4,7 +4,7 @@ package com.lexguard.common.model;
  * 全项目共享的 Elasticsearch 索引名与 Redis Key / PubSub 频道常量中心。
  * <p>
  * 命名规范：全平台统一采用 {@code lg_}（ES 索引前缀）与 {@code lg:}（Redis 命名空间前缀），
- * 供 8081（ai-server）、8083（biz-server）、8084（rag-server）统一引用，避免硬编码漂移及与外部系统冲突。
+ * 供 {@code ai-server}、{@code biz-server}、{@code rag-server} 统一引用，避免硬编码漂移及与外部系统冲突。
  */
 public final class LexGuardConstants {
 
@@ -48,6 +48,24 @@ public final class LexGuardConstants {
     public static final String REDIS_IGN_PREFIX = "lg:ign:";
     /** 错别字/规范用语词典版本号 Key（后台修改词典后递增，驱动各服务本地缓存及时刷新） */
     public static final String REDIS_DICT_TYPO_VERSION = "lg:dict:typo:version";
-    /** Redis Pub/Sub 频道：跨节点广播终止流式问答任务（解决多实例部署下停止信号路由问题） */
+    /**
+     * Redis Pub/Sub 频道：跨节点广播终止流式问答任务（解决多实例部署下停止信号路由问题）。
+     * <ul>
+     *   <li>发布端：{@code lexguard-ai-server} → {@code SmartQaService#stopStream}</li>
+     *   <li>订阅端：{@code lexguard-ai-server} → {@code SmartQaService#subscribeClusterStopTopic}</li>
+     * </ul>
+     */
     public static final String REDIS_TOPIC_QA_STOP = "lg:qa:stop";
+    /**
+     * Redis Stream 领域事件流：笔录权威保存落库后的跨服务解耦交接点，生产端与消费端分处不同微服务，对应类见下。
+     * <ul>
+     *   <li>生产端：{@code lexguard-biz-server} → {@code InquestController#saveInquest}
+     *       → {@code InquestBizService#saveInquestNote} → {@code RedisStreamInquestEventPublisher#publishInquestSaved}</li>
+     *   <li>消费端：{@code lexguard-ai-server} → {@code InquestSavedEventConsumer#pollLoop / dispatchMessage}
+     *       → {@code FourLayerOrchestrator#handleInquestSavedEvent} → {@code executePipelineInternal}</li>
+     * </ul>
+     */
+    public static final String REDIS_STREAM_INQUEST_SAVED = "lg:stream:inquest:saved";
+    /** 笔录保存事件流消费者组名称（市级多副本 ai-server 共享同组竞争消费，防止同笔录重复消耗 GPU） */
+    public static final String REDIS_STREAM_INQUEST_GROUP = "lg-ai-pipeline";
 }

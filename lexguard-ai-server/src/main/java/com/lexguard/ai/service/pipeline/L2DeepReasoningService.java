@@ -30,7 +30,7 @@ import java.util.stream.Stream;
  * <ul>
  *   <li><b>L2-A 供述矛盾发现（{@link #runL2Conflict}）</b>：综合当前笔录与同案他方事实卡，排查笔录内部前后矛盾及跨人员供述冲突，并对当前笔录侧证据执行三级重定位；</li>
  *   <li><b>L2-B 行政案件智能量裁（{@link #runL2Sentencing}）</b>：内置三重零 GPU 硬短路门禁（手动/完结触发 → 行政案件+嫌疑人 → 核心定案四要素 {@code R01~R04} 无缺失），
- *       通过门禁后检索 8084 现行行政处罚法条推理量裁，并对引用法条执行 8084 反查 {@code law_id} 防编造校验。</li>
+ *       通过门禁后检索 {@code rag-server} 现行行政处罚法条推理量裁，并对引用法条执行 {@code rag-server} 反查 {@code law_id} 防编造校验。</li>
  * </ul>
  */
 @Slf4j
@@ -49,9 +49,10 @@ public class L2DeepReasoningService {
     /**
      * 执行 L2-A 深度供述矛盾发现（开启深度思考，115s 超时）。
      *
+     * <p>由 {@link com.lexguard.ai.service.FourLayerOrchestrator} 在深度推理阶段异步调用。
      * <p>将同案其他笔录的 {@code siblingCards} 精简为「文档 ID + 人员/角色 + 结构化事实列表」注入 {@code userPrompt}；
      * 若无同案他方笔录，则引导模型专注排查本份笔录内部的时间、金额、行为细节前后自相矛盾。
-     * 检出的每条矛盾均对当前笔录侧（A 侧）执行 {@link EvidenceLocateService#locate} 三级重定位，确保前端可精准高亮锚点。
+     * 检出的每条矛盾对 A 侧（及同篇内部矛盾的 B 侧）同步执行 {@link EvidenceLocateService#locate} 三级重定位，确保前端双侧联动高亮。
      */
     public List<AnalysisModels.ConflictItem> runL2Conflict(InquestContext ctx,
                                                            List<NoteQaVo> lines,
@@ -79,8 +80,30 @@ public class L2DeepReasoningService {
             List<AnalysisModels.ConflictItem> out = new ArrayList<>();
             for (JsonNode n : resp.json().path("conflicts")) {
                 String quoteA = n.path("quoteA").asText("");
-                // 对当前笔录（A 侧）引文执行三级重定位与 qaId 纠偏；B 侧可能指向同案他方文档故保留原始索引
+                String rawDocIdB = n.path("docIdB").asText("");
+                String docIdB = rawDocIdB.isBlank() ? ctx.getDocumentId() : rawDocIdB;
+                String rawQaIdB = n.path("qaIdB").asText("");
+                String quoteB = n.path("quoteB").asText("");
+
+                // 对当前笔录（A 侧）引文执行三级重定位与 qaId 纠偏
                 EvidenceLocateService.LocateResult locA = locateService.locate(n.path("qaIdA").asText(""), quoteA, lines);
+
+                // 当 B 侧同属本份笔录（笔录内部前后矛盾，如 QA_02 供“3万” vs QA_04 供“5万”）时，同样执行三级重定位以支持双侧同时高亮
+                boolean sameDocB = ctx.getDocumentId() != null && ctx.getDocumentId().equals(docIdB);
+                String finalQaIdB = rawQaIdB;
+                int startOffsetB = 0;
+                int endOffsetB = 0;
+                int locateFlgB = 0;
+                if (sameDocB && !quoteB.isBlank()) {
+                    EvidenceLocateService.LocateResult locB = locateService.locate(rawQaIdB, quoteB, lines);
+                    if (locB.locateFlg() == 1) {
+                        finalQaIdB = locB.qaId();
+                        startOffsetB = locB.startOffset();
+                        endOffsetB = locB.endOffset();
+                        locateFlgB = 1;
+                    }
+                }
+
                 out.add(AnalysisModels.ConflictItem.builder()
                         .subType(n.path("subType").asText("L-05"))
                         .riskLevel(n.path("riskLevel").asInt(2))
@@ -90,9 +113,12 @@ public class L2DeepReasoningService {
                         .startOffsetA(locA.startOffset())
                         .endOffsetA(locA.endOffset())
                         .locateFlgA(locA.locateFlg())
-                        .docIdB(n.path("docIdB").asText(ctx.getDocumentId()))
-                        .qaIdB(n.path("qaIdB").asText(""))
-                        .quoteB(n.path("quoteB").asText(""))
+                        .docIdB(docIdB)
+                        .qaIdB(finalQaIdB)
+                        .quoteB(quoteB)
+                        .startOffsetB(startOffsetB)
+                        .endOffsetB(endOffsetB)
+                        .locateFlgB(locateFlgB)
                         .build());
             }
             return out;
@@ -103,7 +129,10 @@ public class L2DeepReasoningService {
     }
 
     /**
-     * 执行 L2-B 行政案件智能量裁建议（开启深度思考，85s 超时；内置三重零 GPU 短路门禁与 8084 法条反查校验）。
+     * 执行 L2-B 行政案件智能量裁建议（开启深度思考，85s 超时；内置三重零 GPU 短路门禁与 {@code rag-server} 3 级法条反查校验）。
+     *
+     * <p>由 {@link com.lexguard.ai.service.FourLayerOrchestrator} 在深度推理阶段异步调用。
+     * <p>法条依据：先检索现行行政处罚法条，模型输出后再用 {@code ragClient.verifyCitation} 反查其引用是否真实存在，防止编造法条。
      *
      * <p>三重前置硬门禁（任意一条不满足即 0 GPU 直接短路返回 {@code skipped=true}）：
      * <ol>
@@ -145,7 +174,7 @@ public class L2DeepReasoningService {
         }
 
         try {
-            // 检索 8084 现行有效行政处罚法条 Top-5，约束大模型只能基于检索法源给出拘留/罚款幅度建议
+            // 检索 rag-server 现行有效行政处罚法条 Top-5，约束大模型只能基于检索法源给出拘留/罚款幅度建议
             RagContractDtos.LawSearchTraceDto trace = ragClient.search(ctx.getCaseReason() + " 行政处罚 拘留 罚款", List.of(), 5, false);
             List<RagContractDtos.LawSearchHitDto> hits = trace.getResults() == null ? List.of() : trace.getResults();
             String lawsText = hits.isEmpty() ? "未检索到现行有效法条（请先发布法规）" : InquestContextLoader.formatRagLaws(hits);
@@ -163,9 +192,14 @@ public class L2DeepReasoningService {
             );
             emitTrace(clientId, resp.metrics());
 
-            // 8084 反向核验模型引用法条的真实性与 law_id（parentId），校验失败则剥离法源字段防幻觉编造
+            // 通过 rag-server 反向核验模型引用法条的真实性与 law_id（parentId），校验失败则记录观测日志并剥离法源字段防幻觉编造
             String legalSource = resp.json().path("legalSource").asText("");
             RagContractDtos.LawCitationVerifyDto verified = ragClient.verifyCitation(legalSource, hits);
+            if (!verified.isVerified()) {
+                log.warn("[L2-B_SENTENCING] Citation verify failed: legalSource='{}' reason={} candidates={}",
+                        legalSource, verified.getReason(),
+                        hits.stream().map(h -> h.getParentId() + "(" + h.getLawName() + h.getArticleNo() + ")").toList());
+            }
 
             return AnalysisModels.SentencingResult.builder()
                     .skipped(false)

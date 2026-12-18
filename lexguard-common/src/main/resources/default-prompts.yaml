@@ -47,13 +47,13 @@ prompts:
       [输出格式] 严格返回 JSON：{"conflicts":[{"subType":"L-05","riskLevel":3,"summary":"...","qaIdA":"...","quoteA":"...","docIdB":"...","qaIdB":"...","quoteB":"..."}]}
 
   L2_SENTENCING:
-    version: "v1.0"
+    version: "v1.1"
     content: |
       [任务] 基于本案行政案件事实卡与下方现行权威法条，给出案情摘要与初步量裁参考区间；若存在次要要素缺失须在 completeness 中明示。
       [缺失次要要素清单] {{missingElements}}
       [RAG 召回现行权威法条 Top-5]
       {{ragTop5Laws}}
-      [输出格式] 严格返回 JSON：{"caseSummary":"...","completeness":"...","suggestion":"...","legalSource":"引用的权威法条原文片段"}
+      [输出格式] 严格返回 JSON（legalSource 必须直接从上方最核心的一条权威法条逐字摘录“《法名》第X条：条文原文”，不要混拼多条或改写条号）：{"caseSummary":"...","completeness":"...","suggestion":"...","legalSource":"《...》第...条：..."}
 
   L3_SUGGESTION:
     version: "v1.0"

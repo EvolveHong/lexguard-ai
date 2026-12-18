@@ -11,7 +11,7 @@ import java.time.LocalDateTime;
  * 笔录打印拦截与强制放行审计留痕实体，对应业务中台独占的 MySQL 表 {@code lg_print_audit}。
  *
  * <p>核心职责：持久化记录民警触发笔录打印前质检拦截或选择“带风险强制打印”的完整操作留痕，
- * 由 8081 Workflow 引擎在打印门禁决策后通过内部 RPC 写入本表，支撑事后执法监督溯源。
+ * 由 AI 编排服务在打印门禁决策后通过内部 RPC 写入本表，支撑事后执法监督溯源。
  */
 @Data
 @TableName("lg_print_audit")

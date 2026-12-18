@@ -23,7 +23,7 @@ import java.io.IOException;
  *
  * <p>核心职责与安全不变式：
  * <ul>
- *   <li><b>执行顺序</b>：{@code HIGHEST_PRECEDENCE + 10}，紧随 CORS 过滤器之后执行，覆盖前端直连与 8082 MCP 网关透传 JWT 的所有请求；</li>
+ *   <li><b>执行顺序</b>：{@code HIGHEST_PRECEDENCE + 10}，紧随 CORS 过滤器之后执行，覆盖前端直连与 MCP 网关透传 JWT 的所有请求；</li>
  *   <li><b>柔性解析 + 业务强拦截</b>：仅当请求携带合法 {@code Authorization: Bearer <token>} 时，才将解析后的 {@link PolicePrincipal}
  *       及原始令牌写入线程局部上下文 {@link PoliceContextHolder}；未携带或验签失败不在此直接拦截（避免误伤登录/健康检查/内部非涉密接口），
  *       涉密接口在 Service 层严格校验 {@code principal != null} 否则抛出 {@link SecurityException}（映射 401）；</li>

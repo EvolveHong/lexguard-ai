@@ -3,13 +3,13 @@
  * 模块 2：案件级流式智能问答 & MCP/ABAC 联调视图
  *
  * 模块职责：
- * - 通过 `fetch + ReadableStream` 消费 AI 服务(:8081) 推送的 POST SSE `BlockAssembler` 交错块事件流；
+ * - 通过 `fetch + ReadableStream` 消费 AI 编排服务推送的 POST SSE `BlockAssembler` 交错块事件流；
  * - 将 Markdown 正文块（`text`）与内联可折叠 MCP 工具调用卡片（`tool`）按发生时间顺序原地交错渲染；
  * - 实现智能贴底滚动跟随（用户上翻历史时不抢占滚动条）、一键通过 Redis RTopic 停止生成、权威法条原文折叠抽屉与确定性合规溯源底栏。
  *
  * 对接微服务：
- * - lexguard-ai-server (:8081)：`POST /api/qa/stream`（流式问答）、`POST /api/qa/stop`（经 RTopic 中断生成）；
- * - 后端透明链路：AI(:8081) → 纯薄 MCP 网关(:8082) 透传 JWT → BIZ(:8083) ABAC 鉴权与笔录/图谱查询 + RAG(:8084) 现行法条检索。
+ * - lexguard-ai-server（AI 编排服务）：`POST /api/qa/stream`（流式问答）、`POST /api/qa/stop`（经 RTopic 中断生成）；
+ * - 后端透明链路：AI 编排服务 → 纯薄 MCP 网关透传 JWT → 业务中台 ABAC 鉴权与笔录/图谱查询 + 法律检索服务现行法条检索。
  */
 import { reactive, nextTick } from 'vue';
 import { apiJson, authHeaders, resolveApiUrl } from '../api/client';
@@ -158,7 +158,7 @@ async function sendQaStream() {
     running: true,
     liveStatus: '正在连接智能问答流...',
     authorizedUser: '',      // 后端鉴权通过的民警身份标签
-    mcpToolsLoaded: null,    // 本轮从 8082 MCP 网关发现加载的工具数量
+    mcpToolsLoaded: null,    // 本轮从 MCP 网关发现加载的工具数量
     streamId: '',            // 本次流式会话 ID
     firstTokenMs: null,      // 首字/首事件延迟 TTFT（毫秒）
     totalMs: null,           // 端到端总耗时（毫秒）
@@ -358,7 +358,7 @@ async function sendQaStream() {
 /**
  * 主动停止当前正在进行的流式生成：
  * 1. 先在本地立即冻结对应 AI 消息光标并打上「已手动停止」徽章，提供零延迟交互反馈；
- * 2. 调用 8081 `/api/qa/stop` 通过 Redis RTopic 广播取消信号，及时终止后端大模型推理并归还 GPU 配额。
+ * 2. 调用 AI 编排服务 `/api/qa/stop` 通过 Redis RTopic 广播取消信号，及时终止后端大模型推理并归还 GPU 配额。
  */
 async function stopQaStream() {
   if (!qaState.streamId) return;
@@ -369,12 +369,17 @@ async function stopQaStream() {
     activeMsg.running = false;
     activeMsg.liveStatus = '';
   }
-  await apiJson('/api/qa/stop', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ streamId: qaState.streamId })
-  });
-  qaState.streaming = false;
+  try {
+    await apiJson('/api/qa/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ streamId: qaState.streamId })
+    });
+  } catch (err) {
+    console.warn('发送停止生成信号失败:', err.message);
+  } finally {
+    qaState.streaming = false;
+  }
 }
 </script>
 
@@ -382,7 +387,7 @@ async function stopQaStream() {
   <section class="card">
     <!-- 顶部标题与当前生效的 ABAC 民警身份 -->
     <div class="card-header">
-      <h3 class="card-title">案件级流式智能问答（BlockAssembler 交错块流 + 8082 纯薄 MCP 网关 + 8083 ABAC）</h3>
+      <h3 class="card-title">案件级流式智能问答（BlockAssembler 交错块流 + 纯薄 MCP 网关 + 业务中台 ABAC）</h3>
       <span class="badge badge-blue">当前身份：{{ roleLabel }}</span>
     </div>
 

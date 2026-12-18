@@ -39,7 +39,7 @@ public class AuthController {
      * 模拟民警登录并签发 24 小时有效 JWT。
      *
      * <p>调用方：前端登录/顶部角色切换栏直连（无需预先携带 JWT）。
-     * 签发后的 JWT 将由前端随请求头发送至 8080/8081，并在 8081 → 8082 MCP → 8080 整条链路原样透传用于 ABAC 鉴权。
+     * 签发后的 JWT 将由前端随请求头发送至 biz-server / ai-server，并在 ai-server → mcp-server → biz-server 整条链路原样透传用于 ABAC 鉴权。
      */
     @PostMapping("/mock-login")
     public ApiResponse<Map<String, Object>> mockLogin(@RequestBody MockLoginRequest req) {

@@ -9,7 +9,7 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 /**
- * 业务中台全局 REST 异常兜底处理器，统一将后端异常转换为标准 {@link ApiResponse} 结构返回给前端及上游微服务（8081/8082）。
+ * 业务中台全局 REST 异常兜底处理器，统一将后端异常转换为标准 {@link ApiResponse} 结构返回给前端及上游微服务（ai-server / mcp-server）。
  *
  * <p>异常映射约定：
  * <ul>

@@ -21,7 +21,7 @@ server {
     }
 
     # 公安基础业务中台 (:8083)
-    location ~ ^/api/(auth|inquest|dict|graph|biz)(/|$) {
+    location ~ ^/api/(auth|inquest|dict|graph|admin|biz)(/|$) {
         proxy_pass http://127.0.0.1:8083;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;

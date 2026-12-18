@@ -1,23 +1,41 @@
 package com.lexguard.ai;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lexguard.ai.model.AnalysisModels;
 import com.lexguard.ai.qa.AgentHarnessSupport;
 import com.lexguard.ai.qa.BudgetAndDisclaimerAdvisor;
+import com.lexguard.ai.service.AnalysisResultStore;
 import com.lexguard.ai.service.EvidenceLocateService;
+import com.lexguard.ai.service.FourLayerOrchestrator;
+import com.lexguard.ai.service.GpuQuotaDebounceService;
+import com.lexguard.ai.service.SseSessionManager;
+import com.lexguard.common.api.BizException;
+import com.lexguard.common.event.InquestSavedEvent;
 import com.lexguard.common.model.NoteQaVo;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 
 /**
  * {@code lexguard-ai-server} 核心确定性算法与 Agent Harness 关键不变式单元测试。
@@ -247,5 +265,124 @@ class AiPipelineCoreTest {
                 false, List.of(), Set.of(), false
         );
         assertThat(nakedPenalty.level()).isEqualTo("UNVERIFIED_CITATION");
+    }
+
+    /**
+     * 守护常驻笔录 SSE 频道生命周期：单轮分析结束调用 {@code complete} 后保持频道存活，支持后续保存事件连续推送。
+     */
+    @Test
+    void persistentInquestSseChannelShouldStayAliveAcrossRuns() {
+        SseSessionManager mgr = new SseSessionManager();
+        String ch = SseSessionManager.inquestChannelKey("INQ_9001");
+        assertThat(SseSessionManager.isPersistentChannel(ch)).isTrue();
+        assertThat(SseSessionManager.isPersistentChannel("SSE_abc123")).isFalse();
+
+        assertThat(mgr.attachPersistent(ch, null)).isNotNull();
+        mgr.markRunStart(ch);
+        mgr.emit(ch, "ANALYSIS_STARTED", Map.of("runId", "RUN_1"));
+        mgr.emit(ch, "FINAL_SUCCESS", Map.of("partialFlg", 0));
+        mgr.complete(ch);
+
+        // 重连携 Last-Event-ID=1 应正常返回新 Emitter 且不会因上一轮结束被立即完结关闭
+        assertThat(mgr.attachPersistent(ch, "1")).isNotNull();
+    }
+
+    /**
+     * 守护上下文锚点指纹与 OCC 并发对账的核心不变式：
+     * <ol>
+     *     <li>同行两处相同错词生成不同指纹，且无论先采纳前处还是先忽略后处，后处指纹 100% 恒定不受前文长度变化影响；</li>
+     *     <li>在 L1 耗时期间已被采纳替换的错词（如 诚东派出所 → 城东派出所），经 {@link AnalysisResultStore#reconcileQcAgainstLines}
+     *         对账后立即被剔除不再回弹，而同行幸存项（如 询问）的字符偏移自动重校准到最新正文位置。</li>
+     * </ol>
+     */
+    @Test
+    void contextAnchoredQcFingerprintAndOccReconciliationShouldPreventStaleRevival() {
+        String lineBefore = "答：收了赌咨3万元，后来退还赌咨2万元。";
+        int pos1 = lineBefore.indexOf("赌咨");
+        int pos2 = lineBefore.indexOf("赌咨", pos1 + 1);
+        String fp1 = AnalysisResultStore.qcFingerprint("D001", "QA_02", "赌咨", 0, lineBefore, pos1);
+        String fp2Before = AnalysisResultStore.qcFingerprint("D001", "QA_02", "赌咨", 0, lineBefore, pos2);
+        assertThat(fp1).isNotEqualTo(fp2Before);
+
+        // 采纳第一处且替换文本长度变长（"赌咨" -> "涉案赌资"），第二处上下文窗口不变，指纹必须完全一致
+        String lineAfterAdopt = "答：收了涉案赌资3万元，后来退还赌咨2万元。";
+        int pos2After = lineAfterAdopt.indexOf("赌咨");
+        String fp2After = AnalysisResultStore.qcFingerprint("D001", "QA_02", "赌咨", 0, lineAfterAdopt, pos2After);
+        assertThat(fp2After).isEqualTo(fp2Before);
+
+        // 模拟 L1 执行期间民警已将 "诚东派出所" 替换为长度更长的 "杭州市城东派出所"，对账须剔除前者并重对齐 "询问"
+        NoteQaVo latestQa01 = NoteQaVo.builder()
+                .qaId("QA_01").seqNo(0).qaRole("Q")
+                .plainText("问：我是杭州市城东派出所民警，现因你涉嫌赌博对你进行询问，你在哪里？")
+                .build();
+        AnalysisModels.QcItem staleTypo = AnalysisModels.QcItem.builder()
+                .qaId("QA_01").checkType(0).wrongText("诚东派出所").suggestText("城东派出所")
+                .startOffset(4).endOffset(9).build();
+        AnalysisModels.QcItem survivingNorm = AnalysisModels.QcItem.builder()
+                .qaId("QA_01").checkType(2).wrongText("询问").suggestText("讯问")
+                .startOffset(23).endOffset(25).build();
+
+        List<AnalysisModels.QcItem> reconciled = AnalysisResultStore.reconcileQcAgainstLines(
+                List.of(staleTypo, survivingNorm), List.of(latestQa01)
+        );
+        assertThat(reconciled).hasSize(1);
+        assertThat(reconciled.getFirst().getWrongText()).isEqualTo("询问");
+        assertThat(latestQa01.getPlainText().substring(
+                reconciled.getFirst().getStartOffset(), reconciled.getFirst().getEndOffset()
+        )).isEqualTo("询问");
+    }
+
+    /**
+     * 守护事件消费端在 GPU 429 限流与正常完成两种分支下的 ACK 语义，以及常驻 SSE 重连时旧连接清理：
+     * <ol>
+     *     <li>GPU 429 限流拒绝时：绝不触发 {@code onAcknowledged}（保留消息在 PEL 等待配额空闲后重认领），避免静默丢事件；</li>
+     *     <li>正常提交/合并后：必须触发 {@code onAcknowledged} 完成手动 {@code XACK}；</li>
+     *     <li>常驻频道再次 {@code attachPersistent} 时：返回新连接并安全替换旧连接引用。</li>
+     * </ol>
+     */
+    @Test
+    void eventConsumerShouldNotAckOn429QuotaRejectionAndAckOnSuccess() {
+        GpuQuotaDebounceService quotaMock = mock(GpuQuotaDebounceService.class);
+        SseSessionManager sseMgr = new SseSessionManager();
+        ExecutorService directExecutor = mock(ExecutorService.class);
+        doAnswer(inv -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        }).when(directExecutor).execute(any(Runnable.class));
+        FourLayerOrchestrator orchestrator = new FourLayerOrchestrator(
+                null, null, null, null, null, null, null, null,
+                sseMgr, quotaMock, directExecutor, directExecutor
+        );
+
+        InquestSavedEvent ev = InquestSavedEvent.builder()
+                .eventId("EVT_429")
+                .inquestId("INQ_9001")
+                .documentId("D001")
+                .caseId("C001")
+                .triggerType(2)
+                .totalChars(200)
+                .deltaChars(80)
+                .saveTimestamp(System.currentTimeMillis())
+                .build();
+
+        // 1. 模拟 GPU 配额满抛出 429 -> 不应 ACK
+        doThrow(new BizException(429, "GPU配额已满"))
+                .when(quotaMock).submitWithDebounce(eq("D001"), any(), anyLong(), any(), any(), any(), any());
+        AtomicBoolean ackedOn429 = new AtomicBoolean(false);
+        orchestrator.handleInquestSavedEvent(ev, () -> ackedOn429.set(true));
+        assertThat(ackedOn429.get()).isFalse();
+
+        // 2. 模拟正常完成/合入防抖槽 -> 必须 ACK
+        Mockito.reset(quotaMock);
+        doNothing().when(quotaMock).submitWithDebounce(eq("D001"), any(), anyLong(), any(), any(), any(), any());
+        AtomicBoolean ackedOnOk = new AtomicBoolean(false);
+        orchestrator.handleInquestSavedEvent(ev, () -> ackedOnOk.set(true));
+        assertThat(ackedOnOk.get()).isTrue();
+
+        // 3. 常驻频道重连应平滑切换为新 Emitter
+        String ch = SseSessionManager.inquestChannelKey("INQ_9001");
+        SseEmitter first = sseMgr.attachPersistent(ch, null);
+        SseEmitter second = sseMgr.attachPersistent(ch, "1");
+        assertThat(second).isNotSameAs(first);
     }
 }

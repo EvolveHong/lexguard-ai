@@ -12,11 +12,11 @@ import org.springframework.web.client.RestClient;
 import java.util.List;
 
 /**
- * 【平面一：微服务内部 RPC 客户端】供 8081 Workflow 管线与离线评测模块确定性调用 {@code rag-server (8084)}：
+ * 【平面一：微服务内部 RPC 客户端】供 {@code ai-server} Workflow 管线与离线评测模块确定性调用 {@code rag-server}：
  * <ul>
  *     <li>现行有效法条混合检索（BM25 + 向量 + Rerank）；</li>
  *     <li>法条引用真值反查与 {@code law_id} 绑定（零幻觉法条校验红线）；</li>
- *     <li>统一代理调用 8084 独占管理的 {@code text-embedding-v4} 1024 维文本向量化服务（供 ES 语义去重使用）。</li>
+ *     <li>统一代理调用 {@code rag-server} 独占管理的 {@code text-embedding-v4} 1024 维文本向量化服务（供 ES 语义去重使用）。</li>
  * </ul>
  * 所有方法均内置网络/服务异常兜底降级，确保检索侧短暂不可用时不拖垮笔录分析主流程。
  */

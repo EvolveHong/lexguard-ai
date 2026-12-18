@@ -4,13 +4,13 @@ import com.lexguard.ai.client.BizInternalClient;
 import com.lexguard.ai.model.AnalysisModels;
 import com.lexguard.ai.service.AcTypoEngine;
 import com.lexguard.ai.service.AnalysisResultStore;
+import com.lexguard.common.api.BizException;
 import com.lexguard.common.dto.BizContractDtos;
 import com.lexguard.common.model.InquestContext;
 import com.lexguard.common.model.NoteQaVo;
 import com.lexguard.common.security.PoliceContextHolder;
 import com.lexguard.common.security.PolicePrincipal;
 import com.lexguard.common.util.NoteHtmlParser;
-import com.lexguard.common.util.PiiMaskUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
@@ -28,7 +28,7 @@ import java.util.stream.Collectors;
  *   <li><b>未处置红线硬错字拦截</b>：现场跑 L0 AC 自动机 {@code STRICT} 轨道扫描最新笔录，剔除民警已显式忽略的指纹，仍有残留即阻断；</li>
  *   <li><b>必填法定要素缺失拦截</b>：读取 ES 最新一轮六要素核查结论，存在 {@code isRequired == 1 && coverStatus == 0} 即阻断。</li>
  * </ol>
- * <p><b>审计落库铁律</b>：只要触发了违规项（无论常规拦截还是民警填写理由特批强制打印），一律同步写入 8083 biz-server 的打印合规审计表，确保责任可追溯。
+ * <p><b>审计落库铁律</b>：只要触发了违规项（无论常规拦截还是民警填写理由特批强制打印），一律同步写入 {@code biz-server} 的打印合规审计表，确保责任可追溯。
  */
 @Service
 @RequiredArgsConstructor
@@ -49,7 +49,15 @@ public class PrintComplianceService {
     public Map<String, Object> printCheck(AnalysisModels.PrintCheckRequest req) {
         BizContractDtos.InquestContextResponse ctxResp = contextLoader.loadFullContext(req.getInquestId());
         InquestContext ctx = ctxResp.getContext();
-        // 优先扫描前端当前待打印的最新编辑态正文；未传入时回退 8083 库内已存笔录片段
+        // 0. 实时 ABAC 权限校验：非本案承办民警或上级审核员一律拒绝执行打印前合规核查/强制放行
+        PolicePrincipal principal = PoliceContextHolder.getPrincipal();
+        if (principal == null) {
+            throw new BizException(401, "未携带有效民警身份令牌，拒绝执行打印前合规核查");
+        }
+        if (!principal.canAccessCase(ctx.getOrgId(), ctx.getOrgPath(), ctx.getHandlerIds())) {
+            throw new BizException(403, "无权对案件 " + ctx.getCaseId() + " 执行打印签字核查（ABAC 权限拦截：非本案承办民警或上级审核员）");
+        }
+        // 优先扫描前端当前待打印的最新编辑态正文；未传入时回退 biz-server 库内已存笔录片段
         List<String> rawSegments = (req.getNoteSegments() != null && !req.getNoteSegments().isEmpty())
                 ? req.getNoteSegments()
                 : ctxResp.getRawHtmlSegments();
@@ -58,9 +66,14 @@ public class PrintComplianceService {
         // 1. 红线硬错字实时复扫（严格与 AnalysisResultStore 使用一致的 MD5 指纹口径，排除民警已明确“忽略”的误报）
         Set<String> ignored = resultStore.getIgnoredFingerprints(ctx.getDocumentId());
         AcTypoEngine.ScanResult l0 = acTypoEngine.scan(lines, ctx);
+        Map<String, String> lineTextByQaId = new java.util.HashMap<>();
+        for (NoteQaVo l : lines) {
+            lineTextByQaId.put(l.getQaId(), l.getPlainText());
+        }
         List<AcTypoEngine.StrictHit> unresolvedTypos = l0.strictHits().stream()
                 .filter(h -> {
-                    String fp = PiiMaskUtil.md5Hex(ctx.getDocumentId() + "|" + h.getQaId() + "|" + h.getWrongText() + "|0");
+                    String fp = AnalysisResultStore.qcFingerprint(ctx.getDocumentId(), h.getQaId(), h.getWrongText(), 0,
+                            lineTextByQaId.get(h.getQaId()), h.getStartOffset());
                     return !ignored.contains(fp);
                 })
                 .toList();
@@ -82,13 +95,15 @@ public class PrintComplianceService {
         }
         String reasonSummary = reasons.isEmpty() ? "通过全部打印前合规检查" : String.join("；", reasons);
 
-        // 3. 强留痕审计：只要存在违规项，无论是否特批强打，均提取当前登录民警身份并同步落库至 8083 打印审计表
+        // 3. 强留痕审计：特批强制放行必须填写明确审计说明；只要存在违规项，一律同步落库至 biz-server 打印审计表
+        if (blocked && req.isForcePrint() && (req.getForceRemark() == null || req.getForceRemark().isBlank())) {
+            throw new BizException(400, "特批强制打印必须填写明确的审计说明理由");
+        }
         if (blocked) {
-            PolicePrincipal principal = PoliceContextHolder.getPrincipal();
             bizClient.recordPrintAudit(BizContractDtos.PrintAuditRequest.builder()
                     .documentId(ctx.getDocumentId())
                     .caseId(ctx.getCaseId())
-                    .operatorId(principal == null ? "UNKNOWN" : principal.userId())
+                    .operatorId(principal.userId())
                     .blockReason(reasonSummary)
                     .forceFlag(req.isForcePrint() ? 1 : 0)
                     .forceRemark(req.getForceRemark())

@@ -8,7 +8,7 @@ import lombok.Data;
  * 审讯笔录六要素规范字典实体，对应业务中台独占的 MySQL 表 {@code lg_element_dict}。
  *
  * <p>核心职责：定义不同笔录类型与案由下需要核查的“时间、地点、人物、起因、经过、结果”等明细要素及必备级别，
- * 由 {@code InquestBizService} 按笔录元数据动态过滤后下发给 8081 Workflow 引擎进行要素完备性审查。
+ * 由 {@code InquestBizService} 按笔录元数据动态过滤后下发给 AI 编排服务进行要素完备性审查。
  */
 @Data
 @TableName("lg_element_dict")

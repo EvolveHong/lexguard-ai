@@ -261,6 +261,27 @@ class LawRagCoreTest {
         LawCitationVerifyResult fake = verifier.verify("第九百九十九条 凡打麻将一律没收全部房产并判处无期徒刑。", List.of(hit));
         assertThat(fake.isVerified()).isFalse();
 
+        // 覆盖 2026 新版法条典型真实引用形态：带版本/生效日期括号头部、省略号节选、阿拉伯条号简称均须通过；错条号/错法典须拦截
+        LawSearchHit hit2026 = LawSearchHit.builder()
+                .parentId("LAW_ZAGL_CF_2026_v3_ART82")
+                .lawCode("LAW_ZAGL_CF")
+                .lawName("中华人民共和国治安管理处罚法")
+                .version("2026_v3")
+                .articleNo("第八十二条")
+                .fullText("第八十二条 以营利为目的，为赌博提供条件的，或者参与赌博赌资较大的，处五日以下拘留或者一千元以下罚款；情节严重的，处十日以上十五日以下拘留，并处一千元以上五千元以下罚款。")
+                .build();
+        assertThat(verifier.verify(
+                "《中华人民共和国治安管理处罚法》（2026_v3，生效日期：2026-01-01）第八十二条：以营利为目的，为赌博提供条件的……处十日以上十五日以下拘留，并处一千元以上五千元以下罚款。",
+                List.of(hit2026)).isVerified()).isTrue();
+        assertThat(verifier.verify("《治安管理处罚法》第82条", List.of(hit2026)).isVerified()).isTrue();
+        // 旧法错条号（第七十条冒充第八十二条）与张冠李戴法名（刑法冒充治安管理处罚法）必须拦截防幻觉
+        assertThat(verifier.verify(
+                "《中华人民共和国治安管理处罚法》第七十条：以营利为目的，为赌博提供条件的",
+                List.of(hit2026)).isVerified()).isFalse();
+        assertThat(verifier.verify(
+                "《中华人民共和国刑法》第八十二条：以营利为目的，为赌博提供条件的",
+                List.of(hit2026)).isVerified()).isFalse();
+
         // 验证 BM25 Query Expansion：改写与原问句不同且含关键词时，三路并列保留 rawQuery 防改写丢词；相同且无关键词时退化为单 match
         Query expanded = LawHybridSearchService.buildBm25MustQuery(
                 "刑事诉讼法292条怎么理解",

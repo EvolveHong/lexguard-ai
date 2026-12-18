@@ -57,7 +57,7 @@ public class BizInfraConfig {
     @Value("${lexguard.neo4j.password:lexguard1234}")
     private String neo4jPassword;
 
-    /** 跨服务共享的 JWT HMAC 签名密钥（须与 8081/8082 保持一致以支持令牌透传验签） */
+    /** 跨服务共享的 JWT HMAC 签名密钥（须与 ai-server / mcp-server 保持一致以支持令牌透传验签） */
     @Value("${lexguard.jwt.secret}")
     private String jwtSecret;
 
@@ -137,7 +137,7 @@ public class BizInfraConfig {
     /**
      * 案件关系图谱异步重建专用守护线程池（核心 2 / 最大 4 / 队列 32）：
      * 采用 {@link ThreadPoolExecutor.DiscardOldestPolicy} 拒绝策略——当同一时间高频涌入图谱全量重建请求时，
-     * 丢弃队列中最旧的陈旧快照、优先保留最新笔录提取结果，同时不阻塞 8081 Workflow 主分析链路。
+     * 丢弃队列中最旧的陈旧快照、优先保留最新笔录提取结果，同时不阻塞 ai-server 主分析链路。
      */
     @Bean(name = "graphExecutor", destroyMethod = "shutdown")
     public ExecutorService graphExecutor() {

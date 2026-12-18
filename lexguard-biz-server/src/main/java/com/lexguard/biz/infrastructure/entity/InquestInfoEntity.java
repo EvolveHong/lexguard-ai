@@ -10,7 +10,7 @@ import java.time.LocalDateTime;
  * 审讯/询问笔录主记录实体，对应业务中台独占的 MySQL 表 {@code lg_inquest_info}。
  *
  * <p>核心职责：关联案件（{@code caseId}）与被讯问/询问人员（{@code personId}），保存笔录文书元信息及原始分段 HTML 正文，
- * 是前端笔录工作台展示、8081 Workflow 权威上下文加载以及 ES {@code lg_note_qa} CQRS 投影回刷的权威数据源。
+ * 是前端笔录工作台展示、AI 编排服务权威上下文加载以及 ES {@code lg_note_qa} CQRS 投影回刷的权威数据源。
  */
 @Data
 @TableName("lg_inquest_info")

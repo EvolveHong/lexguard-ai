@@ -14,7 +14,7 @@ import java.util.List;
 
 /**
  * 法律 RAG 微服务 Web 层跨域（CORS）配置。
- * <p>由于前端 Vue 3 管理台（Tab 3 法律知识库）直连 8084 端口的 {@code /api/**} 接口，
+ * <p>由于前端 Vue 3 管理台（Tab 3 法律知识库）直连法律检索服务（{@code rag-server}）的 {@code /api/**} 接口，
  * 此处以最高优先级注册 {@link CorsFilter}，确保预检请求与异常响应均携带合法跨域头。
  */
 @Configuration

@@ -24,7 +24,7 @@ import java.util.concurrent.Executor;
  * 架构定位与核心设计不变式：
  * <ul>
  *   <li><b>按需装配</b>：通过 {@code @ConditionalOnClass(NacosConfigManager.class)} 确保仅在引入 Nacos 依赖的服务
- *       （8081 ai-server、8084 rag-server）中注册，不对无 Nacos 依赖的服务（如纯薄网关 8082 mcp-server）造成启动污染；</li>
+ *       （{@code ai-server}、{@code rag-server}）中注册，不对无 Nacos 依赖的服务（如纯薄 MCP 网关 {@code mcp-server}）造成启动污染；</li>
  *   <li><b>离线兜底优先</b>：启动时先加载内置 {@code classpath:default-prompts.yaml} 填充内存快照，即便 Nacos 不可用也能保障核心推理链路正常运转；</li>
  *   <li><b>动态热更新与防破坏校验</b>：挂载 Spring Cloud Alibaba 托管的 {@link NacosConfigManager}，监听 {@code lexguard-prompts.yaml}，
  *       推送变更时先做 YAML 结构校验，格式非法则拒绝生效并保留上一版可用快照，避免一次误配置拖垮全集群大模型调用。</li>

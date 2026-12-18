@@ -174,8 +174,64 @@ body {
   border-color: var(--primary);
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.22);
 }
-.note-meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; }
+.note-meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .note-text { white-space: pre-wrap; word-break: break-word; font-size: 14px; }
+
+/* 常驻可编辑 + 镜像高亮层叠容器（CSS Grid 同格重叠，自动随正文增高且零错位） */
+.note-editor-stack {
+  display: grid;
+  position: relative;
+  width: 100%;
+}
+.note-highlight-backdrop,
+.note-editor-textarea {
+  grid-area: 1 / 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.7;
+  letter-spacing: 0;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  tab-size: 4;
+  box-sizing: border-box;
+}
+.note-highlight-backdrop {
+  z-index: 1;
+  color: transparent;
+  background: transparent;
+  pointer-events: none;
+  user-select: none;
+}
+.note-editor-textarea {
+  z-index: 2;
+  color: var(--text);
+  background: transparent;
+  caret-color: var(--primary);
+  resize: none;
+  overflow: hidden;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.note-editor-textarea:hover {
+  border-color: #cbd5e1;
+}
+.note-editor-textarea:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+.note-editor-textarea::placeholder {
+  color: #94a3b8;
+}
 
 .hl { padding: 1px 3px; border-radius: 3px; font-weight: 600; }
 .hl-strict { background: #fee2e2; color: #991b1b; border-bottom: 2px solid #dc2626; }
@@ -183,6 +239,37 @@ body {
 .hl-law { background: #e0f2fe; color: #075985; border-bottom: 2px solid #0284c7; }
 .hl-conflict { background: #fce7f3; color: #9d174d; border-bottom: 2px solid #db2777; }
 .hl-active { outline: 2px solid #2563eb; background: #dbeafe !important; color: #1e3a8a !important; }
+
+/* 镜像高亮层内严禁任何横向 padding 或字重变化，确保字符偏移与上层 textarea 1:1 像素对齐 */
+.note-highlight-backdrop .hl {
+  padding: 0;
+  border-bottom: none;
+  border-radius: 2px;
+  font-weight: inherit;
+  color: transparent !important;
+}
+.note-highlight-backdrop .hl-strict { background: rgba(254, 202, 202, 0.72); box-shadow: inset 0 -2px 0 #dc2626; }
+.note-highlight-backdrop .hl-context { background: rgba(253, 230, 138, 0.72); box-shadow: inset 0 -2px 0 #d97706; }
+.note-highlight-backdrop .hl-law { background: rgba(186, 230, 253, 0.75); box-shadow: inset 0 -2px 0 #0284c7; }
+.note-highlight-backdrop .hl-conflict { background: rgba(251, 207, 232, 0.75); box-shadow: inset 0 -2px 0 #db2777; }
+.note-highlight-backdrop .hl-active { outline: none; background: rgba(191, 219, 254, 0.88) !important; box-shadow: 0 0 0 2px #2563eb; }
+
+.hl-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.hl-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 3px;
+  vertical-align: middle;
+}
 
 .sub-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .sub-tab {

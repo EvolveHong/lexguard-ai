@@ -14,22 +14,22 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * {@code lexguard-mcp-server} (8082) 纯薄下游 HTTP 转发客户端。
+ * {@code lexguard-mcp-server}（MCP 网关）纯薄下游 HTTP 转发客户端。
  * <p>
  * 架构边界与安全设计：
  * <ul>
  *   <li><b>纯转发零业务逻辑</b>：仅负责将 MCP 工具入参适配为内部契约请求，不访问任何数据库/ES/Neo4j，也不做业务拼接；</li>
- *   <li><b>涉密接口强制透传 JWT</b>：调用 {@code lexguard-biz-server} (8083) 的 4 个业务查询方法均原样透传
- *       {@code Authorization: Bearer <rawJwt>}，由 8083 独立二次验签并执行全链路 ABAC 数据权限过滤与 PII 脱敏；</li>
- *   <li><b>公共法库免个人身份</b>：调用 {@code lexguard-rag-server} (8084) 检索现行公开法律法规条文，无需传递民警个人 JWT。</li>
+ *   <li><b>涉密接口强制透传 JWT</b>：调用 {@code lexguard-biz-server}（业务中台）的 4 个业务查询方法均原样透传
+ *       {@code Authorization: Bearer <rawJwt>}，由 {@code biz-server} 独立二次验签并执行全链路 ABAC 数据权限过滤与 PII 脱敏；</li>
+ *   <li><b>公共法库免个人身份</b>：调用 {@code lexguard-rag-server}（法律检索服务）检索现行公开法律法规条文，无需传递民警个人 JWT。</li>
  * </ul>
  */
 @Component
 public class McpDownstreamClient {
 
-    /** 指向 lexguard-biz-server (8083) 的 RestClient（3s 建连 / 12s 读超时） */
+    /** 指向 lexguard-biz-server（业务中台）的 RestClient（3s 建连 / 12s 读超时） */
     private final RestClient bizRestClient;
-    /** 指向 lexguard-rag-server (8084) 的 RestClient（3s 建连 / 20s 读超时） */
+    /** 指向 lexguard-rag-server（法律检索服务）的 RestClient（3s 建连 / 20s 读超时） */
     private final RestClient ragRestClient;
 
     public McpDownstreamClient(@Qualifier("bizRestClient") RestClient bizRestClient,
@@ -39,7 +39,7 @@ public class McpDownstreamClient {
     }
 
     /**
-     * 转发案件目录检索至 8083（{@code GET /internal/biz/cases/search}），透传民警 JWT 以按 ABAC 权限过滤可见案件。
+     * 转发案件目录检索至 {@code biz-server}（{@code GET /internal/biz/cases/search}），透传民警 JWT 以按 ABAC 权限过滤可见案件。
      *
      * @param rawJwt  当前请求线程的原始民警 JWT
      * @param keyword 案件名称、案由、涉案人或编号关键词（可为空，空则返回全部有权案件）
@@ -58,7 +58,7 @@ public class McpDownstreamClient {
     }
 
     /**
-     * 转发笔录全文检索至 8083（{@code POST /internal/biz/notes/search}），透传民警 JWT 执行实时案件与单位 ABAC 拦截。
+     * 转发笔录全文检索至 {@code biz-server}（{@code POST /internal/biz/notes/search}），透传民警 JWT 执行实时案件与单位 ABAC 拦截。
      *
      * @param rawJwt  当前请求线程的原始民警 JWT
      * @param keyword 案情检索关键词（结合 {@code caseId} 可留空以拉取该案全部笔录）
@@ -78,8 +78,8 @@ public class McpDownstreamClient {
     }
 
     /**
-     * 转发涉案人员关系图谱查询至 8083（{@code GET /internal/biz/graph/person}），透传民警 JWT；
-     * 8083 将按 ABAC 过滤可见子图并自动脱敏证件号。
+     * 转发涉案人员关系图谱查询至 {@code biz-server}（{@code GET /internal/biz/graph/person}），透传民警 JWT；
+     * 业务中台将按 ABAC 过滤可见子图并自动脱敏证件号。
      *
      * @param rawJwt     当前请求线程的原始民警 JWT
      * @param personName 涉案人姓名
@@ -98,7 +98,7 @@ public class McpDownstreamClient {
     }
 
     /**
-     * 转发涉案人员办案区入出区状态核查至 8083（{@code GET /internal/biz/cases/{caseId}/zone-status}），透传民警 JWT。
+     * 转发涉案人员办案区入出区状态核查至 {@code biz-server}（{@code GET /internal/biz/cases/{caseId}/zone-status}），透传民警 JWT。
      *
      * @param rawJwt 当前请求线程的原始民警 JWT
      * @param caseId 案件 ID（如 {@code C001}）
@@ -122,20 +122,20 @@ public class McpDownstreamClient {
     }
 
     /**
-     * 转发现行有效法律法规混合检索至 8084（{@code POST /internal/rag/search}）。
+     * 转发现行有效法律法规混合检索至 {@code rag-server}（{@code POST /internal/rag/search}）。
      * <p>
      * 关键参数说明：
      * <ul>
-     *   <li>{@code enableRewrite(false)}：MCP 工具场景下，上游 8081 大模型已经根据对话上下文组织好了结构化检索词
-     *       （及可选 {@code targetLawName}/{@code targetArticleNo}），关闭 8084 侧二次 LLM 改写可明显降低首字延迟并避免偏题；</li>
-     *   <li>{@code targetLawName}/{@code targetArticleNo}：非空时触发 8084 Self-Query 法典范围过滤与精确条号直查。</li>
+     *   <li>{@code enableRewrite(false)}：MCP 工具场景下，上游 {@code ai-server} 大模型已经根据对话上下文组织好了结构化检索词
+     *       （及可选 {@code targetLawName}/{@code targetArticleNo}），关闭 {@code rag-server} 侧二次 LLM 改写可明显降低首字延迟并避免偏题；</li>
+     *   <li>{@code targetLawName}/{@code targetArticleNo}：非空时触发法律检索服务 Self-Query 法典范围过滤与精确条号直查。</li>
      * </ul>
      *
      * @param query           法律问题、案由或法条查询词
      * @param topK            返回高相关法条数量上限
      * @param targetLawName   可选规范法典名（不含书名号，如 {@code 刑事诉讼法}）
      * @param targetArticleNo 可选规范中文条号（如 {@code 第二百九十二条}）
-     * @return 8084 返回的全链路检索追踪与命中结果；若响应为空则返回安全的空结果对象避免上游空指针
+     * @return {@code rag-server} 返回的全链路检索追踪与命中结果；若响应为空则返回安全的空结果对象避免上游空指针
      */
     public RagContractDtos.LawSearchTraceDto searchActiveLaws(String query,
                                                               int topK,
@@ -177,7 +177,7 @@ public class McpDownstreamClient {
     }
 
     /**
-     * 解包 8083 统一响应 {@link ApiResponse}：
+     * 解包 {@code biz-server} 统一响应 {@link ApiResponse}：
      * 下游空响应或非 200 状态码（如 403 ABAC 拦截、404 案件不存在）不抛异常，
      * 而是转为包含 {@code error} 键的结构化 Map 交回大模型，使 Agent 能如实向民警说明失败或拦截原因。
      */

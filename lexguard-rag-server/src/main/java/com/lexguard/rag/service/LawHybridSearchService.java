@@ -35,7 +35,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 法律垂直混合检索与精排服务（lexguard-rag-server 8084 独占执行）：
+ * 法律垂直混合检索与精排服务（{@code lexguard-rag-server} 独占执行）：
  * 1) qwen-flash 意图分流与忠实改写（ARTICLE_LOOKUP 提取目标法名/中文条号；FACT_SEARCH 口语转法言法语）；
  * 2) Self-Query 确定性路由（仅 ARTICLE_LOOKUP）：按 lg_law_doc 生效目录对齐法名并下推 law_code 过滤（库内未收录直接短路返回空，
  *    绝不拿近名法典同条号充数），叠加 article_no 精确直查路保送主法条（不对 article_no 做硬过滤防漏单行司法解释）；
@@ -148,7 +148,7 @@ public class LawHybridSearchService {
             rewrittenQuery = rw.rewrittenQuery();
             keywords = rw.keywords();
         } else if (!cleanCallerLaw.isEmpty() || !cleanCallerArt.isEmpty()) {
-            // MCP 工具（8081 大模型直填 lawName/articleNo）零额外改写调用，直接进入同一套 Self-Query 确定性路由
+            // MCP 工具（ai-server 大模型直填 lawName/articleNo）零额外改写调用，直接进入同一套 Self-Query 确定性路由
             queryType = BailianQueryRewriteClient.QUERY_TYPE_ARTICLE_LOOKUP;
             targetLawName = cleanCallerLaw;
             targetArticleNo = cleanCallerArt;

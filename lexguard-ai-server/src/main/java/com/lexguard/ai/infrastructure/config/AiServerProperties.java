@@ -71,13 +71,13 @@ public class AiServerProperties {
         private int maxLeaseSeconds = 300;
     }
 
-    /** 平面一下游微服务内部接口根地址 */
+    /** 平面一下游微服务内部接口根地址（由配置中心/application.yml 注入下游地址，支持 Nacos 服务发现或直连地址） */
     @Data
     public static class DownstreamProps {
-        /** 业务主服务 {@code biz-server} 内部接口地址（审讯上下文、字典、笔录投影、图谱、打印审计） */
-        private String bizUrl = "http://127.0.0.1:8083";
-        /** 法规检索服务 {@code rag-server} 内部接口地址（混合法条检索、引用反查、向量化） */
-        private String ragUrl = "http://127.0.0.1:8084";
+        /** 业务中台 {@code biz-server} 内部接口地址（由配置中心/application.yml 注入下游地址，支持 Nacos 服务发现或直连地址；供审讯上下文、字典、笔录投影、图谱、打印审计调用） */
+        private String bizUrl;
+        /** 法律检索服务 {@code rag-server} 内部接口地址（由配置中心/application.yml 注入下游地址，支持 Nacos 服务发现或直连地址；供混合法条检索、引用反查、向量化调用） */
+        private String ragUrl;
     }
 
     /** 浏览器跨域访问控制参数 */

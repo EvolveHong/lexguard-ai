@@ -8,7 +8,7 @@ import lombok.NoArgsConstructor;
 import java.util.List;
 
 /**
- * {@code lexguard-rag-server} (8084) 与上游服务（8081 AI 工作流服务 / 8082 MCP 协议网关）之间的纯跨服务 HTTP 契约 DTO 集合。
+ * {@code lexguard-rag-server}（法律检索服务）与上游服务（AI 编排服务 / MCP 网关）之间的纯跨服务 HTTP 契约 DTO 集合。
  * <p>
  * 覆盖三大法条知识库能力：现行有效法律法规混合检索（精确条号直查 + BM25 + KNN + RRF + Rerank）、
  * 大模型引用法条的真实性防幻觉核验，以及批量文本稠密向量化（Embedding）。
@@ -84,14 +84,14 @@ public final class RagContractDtos {
         private int rrfCandidateCount;
         /** 本次查询是否实际调用了精排模型（精排服务降级时为 false） */
         private boolean rerankUsed;
-        /** 8084 检索全流程耗时（毫秒） */
+        /** rag-server 检索全流程耗时（毫秒） */
         private long costMs;
         /** 最终按相关性降序排列的权威法条命中列表 */
         private List<LawSearchHitDto> results;
     }
 
     /**
-     * 法条引用真实性核验结果 DTO（供 8081 对大模型产出的法律依据做防幻觉后置校验）。
+     * 法条引用真实性核验结果 DTO（供 AI 编排服务对大模型产出的法律依据做防幻觉后置校验）。
      */
     @Data
     @Builder
@@ -115,7 +115,7 @@ public final class RagContractDtos {
     }
 
     /**
-     * 调用 8084 {@code /internal/rag/search} 发起现行有效法条检索的请求体。
+     * 调用法律检索服务 {@code /internal/rag/search} 发起现行有效法条检索的请求体。
      */
     @Data
     @Builder
@@ -137,7 +137,7 @@ public final class RagContractDtos {
     }
 
     /**
-     * 调用 8084 核验大模型引用法条真实性的请求体。
+     * 调用法律检索服务核验大模型引用法条真实性的请求体。
      */
     @Data
     @Builder
@@ -146,12 +146,12 @@ public final class RagContractDtos {
     public static class RagVerifyRequest {
         /** 待核验的法条出处表述（如“《治安管理处罚法》第八十二条”） */
         private String legalSource;
-        /** 上游本次已召回的候选法条列表（8084 优先在候选集中匹配以减少额外检索开销） */
+        /** 上游本次已召回的候选法条列表（rag-server 优先在候选集中匹配以减少额外检索开销） */
         private List<LawSearchHitDto> candidates;
     }
 
     /**
-     * 调用 8084 批量计算文本稠密向量的请求体。
+     * 调用法律检索服务批量计算文本稠密向量的请求体。
      */
     @Data
     @Builder
@@ -163,7 +163,7 @@ public final class RagContractDtos {
     }
 
     /**
-     * 8084 批量文本向量化响应体。
+     * 法律检索服务批量文本向量化响应体。
      */
     @Data
     @Builder

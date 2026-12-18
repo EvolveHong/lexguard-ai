@@ -7,23 +7,27 @@
  * - 直观呈现三级实体对齐策略：L1 实名身份证脱敏跨案唯一、L2 无证同名案间隔离、L3 同案同音/形近疑似同一人（红虚线 SUSPECT_SAME）。
  *
  * 对接微服务：
- * - lexguard-biz-server (:8083)：`GET /api/graph/{caseId}` 拉取指定案件的 Neo4j 节点与关系列表。
+ * - lexguard-biz-server（业务中台）：`GET /api/graph/{caseId}` 拉取指定案件的 Neo4j 节点与关系列表。
  */
-import { reactive, computed, onMounted, onActivated } from 'vue';
-import { apiJson } from '../api/client';
+import { reactive, computed, watch, onMounted, onActivated } from 'vue';
+import { apiJson, jwtToken } from '../api/client';
 
 // ==================== 图谱查询与数据状态 ====================
-/** 当前选中案件编号及后端返回的节点/关系边原始数据 */
-const graphState = reactive({ caseId: 'C001', nodes: [], edges: [] });
+/** 当前选中案件编号、后端返回的节点/关系边原始数据及 ABAC/网络错误提示 */
+const graphState = reactive({ caseId: 'C001', nodes: [], edges: [], error: '' });
 
-/** 向 biz-server(:8083) 拉取当前选中案件的 Neo4j 关系子图 */
+/** 向 biz-server（业务中台）拉取当前选中案件的 Neo4j 关系子图（实时校验 ABAC 权限） */
 async function loadCaseGraph() {
+  graphState.error = '';
   try {
     const data = await apiJson('/api/graph/' + graphState.caseId);
     graphState.nodes = data.nodes || [];
     graphState.edges = data.edges || [];
   } catch (err) {
-    console.warn('加载案件关系图谱(8083)失败:', err.message);
+    // 越权被 ABAC 拒绝或服务异常时立即清空旧案图谱，避免跨案残留误导
+    graphState.nodes = [];
+    graphState.edges = [];
+    graphState.error = err.message || '加载案件关系图谱失败';
   }
 }
 
@@ -67,8 +71,11 @@ function nodeNameById(id) {
 }
 
 onMounted(loadCaseGraph);
-// 父级 App.vue 启用了 KeepAlive，切回本 Tab 时自动刷新以立即看到 Tab 1 刚重建好的图谱
+// 父级 App.vue 启用了 KeepAlive，切回本 Tab 或切换顶部民警角色时立即按最新身份刷新图谱与 ABAC 权限
 onActivated(loadCaseGraph);
+watch(jwtToken, (val, oldVal) => {
+  if (val && val !== oldVal) loadCaseGraph();
+});
 </script>
 
 <template>
@@ -83,6 +90,10 @@ onActivated(loadCaseGraph);
         </select>
         <button class="btn btn-primary btn-sm" @click="loadCaseGraph">刷新图谱</button>
       </div>
+    </div>
+
+    <div v-if="graphState.error" class="status-banner danger">
+      <span>⛔ {{ graphState.error }}</span>
     </div>
 
     <div class="grid-equal">

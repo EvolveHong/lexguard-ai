@@ -18,7 +18,7 @@ import java.util.List;
  * 错别字与语境规范用语词典管理控制器（面向前端词典维护页面直连）。
  *
  * <p>核心职责：提供词条的查询、新增与删除能力；所有写操作均由 {@link TypoDictService} 落库 MySQL 后
- * 同步更新 Redis 版本号并广播事件，确保 8081 Workflow 集群内的 AC 自动机毫秒级热更新。
+ * 同步更新 Redis 版本号并广播事件，确保 ai-server 集群内的 AC 自动机毫秒级热更新。
  */
 @RestController
 @RequestMapping("/api/dict")
@@ -38,7 +38,7 @@ public class DictController {
     }
 
     /**
-     * 新增一条错别字或语境规范规则，并触发 8081 AC 自动机集群热重载。
+     * 新增一条错别字或语境规范规则，并触发 ai-server AC 自动机集群热重载。
      *
      * <p>调用方：前端“规范用语词典管理”页面直连。
      */
@@ -48,7 +48,7 @@ public class DictController {
     }
 
     /**
-     * 按主键删除指定词典规则，并触发 8081 AC 自动机集群热重载。
+     * 按主键删除指定词典规则，并触发 ai-server AC 自动机集群热重载。
      *
      * <p>调用方：前端“规范用语词典管理”页面直连。
      */

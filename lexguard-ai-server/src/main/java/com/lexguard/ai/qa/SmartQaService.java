@@ -57,8 +57,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * 【平面二：Agent 智能问答引擎（单循环非阻塞交错块流 Agent Harness）】
  * 严格对标 Claude Code (QueryEngine + content_block_*) 与 DeepSeek Harness (dsh-agent-loop + BlockAssembler)：
- * 1. Progressive Disclosure（按需拉取）：System Prompt 仅注入民警身份与焦点案件 ID，绝不绕过 8083 ABAC 预灌案情摘要，
- *    所有案情、笔录、图谱、办案区状态与法条均 100% 经 8082 纯薄 MCP 网关实时查证；
+ * 1. Progressive Disclosure（按需拉取）：System Prompt 仅注入民警身份与焦点案件 ID，绝不绕过业务中台 ABAC 预灌案情摘要，
+ *    所有案情、笔录、图谱、办案区状态与法条均 100% 经纯薄 MCP 网关实时查证；
  * 2. 统一交错块流 SSE 协议（turn_start / block_start[lazy] / block_delta / block_stop / tool_use_start / tool_use_result / turn_done），
  *    前后端与上下文严格 Single Source of Truth，支持任意多跳 Text → Tool(s) → Text → Tool(s) → Text 原地交错呈现；
  * 3. 非阻塞流式驱动（internalToolExecutionEnabled=false + .publishOn(sseScheduler) + dagWorkerExecutor 并发执行工具），
@@ -289,8 +289,9 @@ public class SmartQaService {
     }
 
     /**
-     * 问答流总入口：在当前 Servlet 线程完成配额校验、身份捕获与上下文组装，
-     * 随即切换到 {@code sseScheduler} 异步驱动多跳 Agent 状态机并立即返回 {@link SseEmitter}。
+     * 流式智能问答的核心入口（由 {@code SmartQaController#stream} 调用）：
+     * 在当前 Servlet 线程完成配额校验、身份捕获（记忆按 {@code userId:sessionId} 隔离）与上下文组装，
+     * 随即切换到 {@code sseScheduler} 异步驱动 {@code runAgentStep} 多跳状态机（并发调 MCP 工具）并立即返回 {@link SseEmitter}。
      */
     public SseEmitter streamAnswer(QaStreamRequest req) {
         long turnStartMs = System.currentTimeMillis();
@@ -310,7 +311,7 @@ public class SmartQaService {
             return emitter;
         }
 
-        // 加载已发现的 8082 MCP 工具，并统一套上 JwtScopedToolCallback 实现跨线程 JWT 绑定
+        // 加载已发现的 MCP 网关工具，并统一套上 JwtScopedToolCallback 实现跨线程 JWT 绑定
         ToolCallback[] scopedMcpTools = buildScopedMcpTools();
         Map<String, ToolCallback> toolByName = new LinkedHashMap<>();
         for (ToolCallback cb : scopedMcpTools) {
@@ -318,7 +319,9 @@ public class SmartQaService {
         }
 
         // 拼装本轮完整初始上下文：System Prompt（仅身份与焦点指针）+ 历史微压缩回合 + 本轮提问
-        SessionMemoryState sessionState = sessionMemory.computeIfAbsent(sessionId, k -> new SessionMemoryState());
+        // 记忆键强制绑定 principal.userId()，防止同一浏览器切换高低权限民警身份时发生跨用户会话记忆串号越权
+        String memoryKey = (principal == null ? "ANON" : principal.userId()) + ":" + sessionId;
+        SessionMemoryState sessionState = sessionMemory.computeIfAbsent(memoryKey, k -> new SessionMemoryState());
         String systemPrompt = buildQaSystemPrompt(req, principal);
         List<Message> turnMessages = new ArrayList<>();
         turnMessages.add(new SystemMessage(systemPrompt));
@@ -796,7 +799,7 @@ public class SmartQaService {
 
     /**
      * 动态获取已发现的 MCP 工具列表，并逐一包装为 {@link JwtScopedToolCallback}。
-     * 若 {@code mcp-server (8082)} 尚未启动或短暂离线，降级返回空数组（保证纯对话模式不崩溃）。
+     * 若 {@code mcp-server} 尚未启动或短暂离线，降级返回空数组（保证纯对话模式不崩溃）。
      */
     private ToolCallback[] buildScopedMcpTools() {
         try {
@@ -812,7 +815,7 @@ public class SmartQaService {
                     .map(JwtScopedToolCallback::new)
                     .toArray(ToolCallback[]::new);
         } catch (Exception e) {
-            log.warn("MCP tools temporarily unavailable (8082 offline?): {}", e.getMessage());
+            log.warn("MCP tools temporarily unavailable (mcp-server offline?): {}", e.getMessage());
             return new ToolCallback[0];
         }
     }

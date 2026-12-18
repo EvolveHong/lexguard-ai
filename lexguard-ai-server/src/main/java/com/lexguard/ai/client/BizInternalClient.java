@@ -3,8 +3,6 @@ package com.lexguard.ai.client;
 import com.lexguard.common.api.ApiResponse;
 import com.lexguard.common.api.BizException;
 import com.lexguard.common.dto.BizContractDtos;
-import com.lexguard.common.model.InquestContext;
-import com.lexguard.common.model.NoteQaVo;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.ParameterizedTypeReference;
@@ -15,13 +13,13 @@ import org.springframework.web.client.RestClient;
 import java.util.List;
 
 /**
- * 【平面一：微服务内部 RPC 客户端】供 8081 Workflow 编排引擎确定性调用 {@code biz-server (8083)} 内部接口。
+ * 【平面一：微服务内部 RPC 客户端】供 {@code ai-server} Workflow 编排引擎确定性调用 {@code biz-server} 内部接口。
  * <p>
  * 架构边界说明：
  * <ul>
  *     <li>本客户端仅用于<b>平面一（四层质检分析管线）</b>的后端确定性数据同步——拉取审讯权威上下文、要件/错别字字典、
  *         回写笔录投影、触发 Neo4j 图谱重建与记录打印审计。</li>
- *     <li><b>平面二（智能问答 Agent）</b>严禁绕过本客户端直读涉密案情，所有问答查询必须经 {@code mcp-server (8082)}
+ *     <li><b>平面二（智能问答 Agent）</b>严禁绕过本客户端直读涉密案情，所有问答查询必须经 {@code mcp-server}
  *         携带民警 JWT 执行实时 ABAC 权限校验。</li>
  * </ul>
  */
@@ -85,30 +83,6 @@ public class BizInternalClient {
                 .body(new ParameterizedTypeReference<>() {
                 });
         return (resp != null && resp.data() != null) ? resp.data() : List.of();
-    }
-
-    /**
-     * 将结构化切分后的笔录问答行回写投影至 {@code biz-server}（同步落库/ES 并计算相对上一轮的增量字数 {@code deltaChars}）。
-     * <p>
-     * 下游调用异常时降级在本地按全部字符数构造兜底响应，确保分析主流程继续推进。
-     */
-    public BizContractDtos.NoteProjectResponse projectNote(InquestContext ctx, List<NoteQaVo> lines) {
-        try {
-            ApiResponse<BizContractDtos.NoteProjectResponse> resp = bizRestClient.post()
-                    .uri("/internal/biz/notes/project")
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(BizContractDtos.NoteProjectRequest.builder().context(ctx).lines(lines).build())
-                    .retrieve()
-                    .body(new ParameterizedTypeReference<>() {
-                    });
-            if (resp != null && resp.data() != null) {
-                return resp.data();
-            }
-        } catch (Exception e) {
-            log.warn("Failed to project note via biz-server for docId={}: {}", ctx.getDocumentId(), e.getMessage());
-        }
-        int total = lines == null ? 0 : lines.stream().mapToInt(l -> l.getPlainText().length()).sum();
-        return BizContractDtos.NoteProjectResponse.builder().totalChars(total).deltaChars(total).build();
     }
 
     /**

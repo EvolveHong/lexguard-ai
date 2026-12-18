@@ -5,7 +5,7 @@ package com.lexguard.common.security;
  * <p>
  * 核心使用约束与安全不变式：
  * <ul>
- *   <li><b>成对写入与清理</b>：由各微服务 Servlet 鉴权过滤器（如 8082 {@code JwtPoliceAuthFilter}、8081/8083 鉴权过滤器）
+ *   <li><b>成对写入与清理</b>：由各微服务 Servlet 鉴权过滤器（如 {@code mcp-server} {@code JwtPoliceAuthFilter}、{@code ai-server}/{@code biz-server} 鉴权过滤器）
  *       在请求入口调用 {@link #set(PolicePrincipal, String)} 写入，并<b>必须</b>在 {@code finally} 块中调用 {@link #clear()}，
  *       杜绝 Tomcat 线程池复用导致后一个请求误读上一位民警的身份（跨民警串号泄密）及内存泄漏；</li>
  *   <li><b>跨线程/异步流边界</b>：Reactor 异步流式场景或自定义工作线程池无法自动继承此 {@link ThreadLocal}，
@@ -16,7 +16,7 @@ public final class PoliceContextHolder {
 
     /** 当前线程绑定的已验签民警身份主体 */
     private static final ThreadLocal<PolicePrincipal> PRINCIPAL_HOLDER = new ThreadLocal<>();
-    /** 当前线程绑定的原始 JWT 字符串（便于薄网关 8082 等原样透传给下游 8083 执行二次验签与 ABAC 过滤） */
+    /** 当前线程绑定的原始 JWT 字符串（便于薄网关 mcp-server 等原样透传给下游 biz-server 执行二次验签与 ABAC 过滤） */
     private static final ThreadLocal<String> RAW_JWT_HOLDER = new ThreadLocal<>();
 
     private PoliceContextHolder() {

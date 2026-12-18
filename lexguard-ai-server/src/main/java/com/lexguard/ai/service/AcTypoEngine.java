@@ -43,7 +43,7 @@ import java.util.Map;
  *   </li>
  *   <li><b>{@code volatile} 不可变快照无锁并发读</b>：将 {@link Trie} 与规则映射表打包为不可变 {@link AcSnapshot}，
  *       重载时在后台新构完成后通过 {@code volatile} 原子替换引用；扫描路径全程零锁且永不出现 Trie 与 ruleMap 撕裂。</li>
- *   <li><b>推拉双保险集群热加载</b>：词表由 8083 biz-server 独占管理；启动时订阅 Redisson {@code RTopic} 实现秒级广播热更新，
+ *   <li><b>推拉双保险集群热加载</b>：词表由 {@code biz-server} 独占管理；启动时订阅 Redisson {@code RTopic} 实现秒级广播热更新，
  *       同时配合 30s 定时轮询 Redis 版本号 {@code lg:dict:typo:version} 作为 Pub/Sub 断线丢消息的兜底保障。</li>
  * </ol>
  */
@@ -122,7 +122,7 @@ public class AcTypoEngine {
             log.warn("Initial AC dict fetch from biz-server deferred (biz-server may still be starting): {}", e.getMessage());
         }
         try {
-            // 订阅 8083 发布词表时推送的版本号主题，实现多节点毫秒/秒级实时热切换
+            // 订阅 biz-server 发布词表时推送的版本号主题，实现多节点毫秒/秒级实时热切换
             redissonClient.getTopic(LexGuardConstants.REDIS_DICT_TYPO_VERSION, StringCodec.INSTANCE)
                     .addListener(String.class, (channel, newVer) -> {
                         if (newVer != null && !newVer.equals(loadedVersion)) {
@@ -160,7 +160,7 @@ public class AcTypoEngine {
     }
 
     /**
-     * 从 8083 biz-server 拉取全部启用态词条，串行重建 Trie 树与规则表并原子替换 {@code volatile snapshot}。
+     * 从 {@code biz-server} 拉取全部启用态词条，串行重建 Trie 树与规则表并原子替换 {@code volatile snapshot}。
      *
      * <p>写路径使用 {@code synchronized} 避免并发重复重建；读路径 {@link #scan} 完全不加锁，无任何停顿。
      */

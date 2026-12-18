@@ -37,10 +37,18 @@ public final class AnalysisModels {
          */
         @Builder.Default
         private int triggerType = 2;
-        /** 当前编辑器中的笔录文本分段列表 */
+        /** 可选笔录段落列表（仅兼容兜底；主流程 100% 从 {@code biz-server} 读取已权威落盘的笔录正文） */
         private List<String> noteSegments;
-        /** 前端 SSE 订阅客户端标识，用于将各层实时产出回推至对应工作台窗口 */
+        /** 前端 SSE 订阅会话/频道标识（为空时默认推送至常驻笔录频道 {@code INQ:{inquestId}}） */
         private String clientId;
+        /** 来源领域事件编号（经 Redis Streams 消费触发时携带，便于前端追踪事件链路） */
+        private String eventId;
+        /** 触发来源标识：{@code EVENT_STREAM}（{@code biz-server} 保存事件驱动）或 {@code MANUAL}（手动重新分析） */
+        private String triggerSource;
+        /** {@code biz-server} 保存投影阶段权威计算的笔录总字符数（透传防 {@code ai-server} 二次计算） */
+        private Integer totalChars;
+        /** {@code biz-server} 保存投影阶段权威计算的字数增量（透传供 50 字自动保存门控判定） */
+        private Integer deltaChars;
     }
 
     /**
@@ -254,6 +262,12 @@ public final class AnalysisModels {
         private String qaIdB;
         /** 参照比对笔录（B 侧）原话摘录 */
         private String quoteB;
+        /** B 侧原话在本笔录目标行中的起始字符偏移（含；仅本笔录内部矛盾时有效，跨笔录为 0） */
+        private int startOffsetB;
+        /** B 侧原话在本笔录目标行中的结束字符偏移（不含；仅本笔录内部矛盾时有效，跨笔录为 0） */
+        private int endOffsetB;
+        /** B 侧本笔录证据定位标志：{@code 1} = 定位成功（前端双侧同时高亮），{@code 0} = 跨笔录或未定位 */
+        private int locateFlgB;
         /** 民警处置状态枚举：{@code 0} = 待处理，{@code 1} = 已采纳，{@code 2} = 已忽略 */
         private int status;
         /** 冲突稳定业务指纹（跨轮次继承处置态及精确去重键） */
@@ -360,13 +374,23 @@ public final class AnalysisModels {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class DisposeRequest {
+        /** 审讯场次 ID（用于实时 ABAC 校验与误报回流时提取真实案件上下文与笔录原文） */
+        private String inquestId;
         /** 所属笔录文书 ID */
         private String documentId;
         /** 待处置的告警结果 ID */
         private String resultId;
-        /** 待处置告警的业务指纹（同指纹结果将在后续轮次继承本次处置态） */
+        /** 前端持有的告警指纹（仅矛盾项等无错词定位信息的告警使用；质检项由服务端按最新正文重算） */
         private String fingerprint;
-        /** 目标处置状态枚举：{@code 0} = 待处理，{@code 1} = 采纳，{@code 2} = 忽略 */
+        /** 质检项所在问答行（质检项处置时由服务端据此重算“第几次出现”指纹，避免前端持有过期指纹） */
+        private String qaId;
+        /** 质检项错词原文 */
+        private String wrongText;
+        /** 质检项检查类型 */
+        private int checkType;
+        /** 质检项在目标行中的当前起始偏移（前端已随同行替换平移） */
+        private int startOffset;
+        /** 目标处置状态枚举：{@code 0} = 待处理，{@code 1} = 采纳，{@code 2} = 已忽略 */
         private int status;
         /** 是否同时将该条误报回流至离线评测库 {@code lg_eval_sample} */
         private boolean feedbackToEval;
